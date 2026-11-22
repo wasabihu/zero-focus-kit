@@ -1,0 +1,35 @@
+{
+  "timezone": "Asia/Shanghai",
+  "askFirst": ["支付或转账", "删除数据", "对外提交或发送消息", "恢复浏览器登录态"],
+  "sources": {
+    "zerofocus": {
+      "name": "Zero-Focus Trigger",
+      "adapter": "zero-focus-source"
+    }
+  },
+  "agents": {
+    "zero-focus": {
+      "name": "Zero-Focus Orchestrator",
+      "worker": "mac-local",
+      "use": "zero-focus-agent",
+      "access": "edit",
+      "command": ["--plan", "/ABSOLUTE/PATH/TO/zero-focus-kit/examples/dual-channel-workflow.json"]
+    }
+  },
+  "channels": {
+    "desktop": {
+      "name": "Desktop Notification"
+    }
+  },
+  "rules": [
+    {
+      "name": "Zero-Focus 跨端核对与审批",
+      "when": { "source": "zerofocus", "types": ["zerofocus.*"] },
+      "to": "zero-focus",
+      "cwd": "~/code/workspace",
+      "prompt": "按可信计划执行：先校验 sessfork 域名登录态，沙箱处理资料并压缩输出，最后经无障碍树预填表单，高风险提交按钮通过卡片交由本人拍板。",
+      "resume": true,
+      "tell": "needed"
+    }
+  ]
+}

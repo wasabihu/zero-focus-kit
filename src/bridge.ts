@@ -1,0 +1,322 @@
+// Unified Zero-Focus workflow orchestrator & Node bridge.
+// Composes sessfork preflight + microsandbox/rtk execution + agent-desktop STALE_REF/policy guard + agent-autoloop receipts.
+// Trust boundary: ONLY the trusted WorkflowPlan + rule `access` + hub `context.answers` govern execution.
+// External `context.events` text (summary/detail) is strictly untrusted data and NEVER alters commands, cwd, access, or approvals.
+import { executeDesktopAction, takeDesktopSnapshot, type ExecuteDesktopResult } from "./desktop.ts";
+import { runInMicrosandbox, type MicrosandboxResult } from "./microsandbox.ts";
+import { extractTrustedApprovals } from "./policy.ts";
+import { formatReceiptMessage, sanitizeUntrustedText } from "./receipt.ts";
+import { runWithRtk, type RtkExecResult } from "./rtk.ts";
+import { checkSessforkPreflight, type SessforkPreflightResult } from "./sessfork.ts";
+import type {
+  AccessMode,
+  AccessibilityElement,
+  AccessibilitySnapshot,
+  AutoloopContext,
+  AutoloopReceipt,
+  ContextAnswer,
+  DesktopStepSpec,
+  WorkflowPlan,
+} from "./types.ts";
+
+export type ZeroFocusTurnInput = {
+  plan: WorkflowPlan;
+  access: AccessMode;
+  cwd: string;
+  context: AutoloopContext;
+  env?: NodeJS.ProcessEnv;
+  binaries?: {
+    sessfork?: string;
+    desktop?: string;
+    msb?: string;
+    rtk?: string;
+  };
+};
+
+export type ZeroFocusTurnOutcome = {
+  status: "done" | "approval_required" | "cancelled_by_human" | "denied" | "stale_ref" | "failed";
+  /** Protocol-ready final text (first line + optional fenced ```agent-autoloop block). */
+  message: string;
+  receipt?: AutoloopReceipt;
+  preflight?: SessforkPreflightResult;
+  commandResults: Array<{ id: string; result: RtkExecResult | MicrosandboxResult }>;
+  desktopResults: Array<{ id: string; result: ExecuteDesktopResult }>;
+};
+
+type ParsedDecisionMeta = {
+  kind: "zero-focus-approval" | "sessfork-auth";
+  stepId?: string;
+  choice: number | null;
+  chosen?: string | null;
+  label?: string;
+};
+
+function parseAnswerDecisions(answers: ContextAnswer[]): ParsedDecisionMeta[] {
+  const out: ParsedDecisionMeta[] = [];
+  for (const answer of answers) {
+    if (typeof answer.about !== "string" || !answer.about.trim()) continue;
+    try {
+      const meta = JSON.parse(answer.about) as Record<string, unknown>;
+      if (meta?.kind === "zero-focus-approval" && typeof meta.stepId === "string") {
+        const fp = meta.fingerprint as { label?: string } | undefined;
+        out.push({
+          kind: "zero-focus-approval",
+          stepId: meta.stepId,
+          choice: answer.choice,
+          chosen: answer.chosen,
+          label: typeof fp?.label === "string" ? fp.label : undefined,
+        });
+      } else if (meta?.kind === "sessfork-auth") {
+        out.push({ kind: "sessfork-auth", choice: answer.choice, chosen: answer.chosen });
+      }
+    } catch {
+      // Ignore unrelated answer cards.
+    }
+  }
+  return out;
+}
+
+function resolveStepElement(
+  step: DesktopStepSpec,
+  snapshot: AccessibilitySnapshot,
+): { ref: string; element?: AccessibilityElement } {
+  if (step.ref) {
+    return { ref: step.ref, element: snapshot.elements.find((e) => e.ref === step.ref) };
+  }
+  if (step.targetLabel) {
+    const found = snapshot.elements.find(
+      (el) =>
+        el.label.trim() === step.targetLabel!.trim() &&
+        (!step.targetRole || el.role.trim().toLowerCase() === step.targetRole.trim().toLowerCase()),
+    );
+    if (found) return { ref: found.ref, element: found };
+  }
+  // Missing ref triggers STALE_REF inside classifyDesktopAction rather than guessing another element.
+  return { ref: `@${snapshot.snapshotId}:missing_${step.id}` };
+}
+
+export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcome {
+  const env = input.env ?? process.env;
+  const commandResults: ZeroFocusTurnOutcome["commandResults"] = [];
+  const desktopResults: ZeroFocusTurnOutcome["desktopResults"] = [];
+
+  // Check if human explicitly rejected a previous ask card in `context.answers`.
+  const decisions = parseAnswerDecisions(input.context.answers ?? []);
+  const rejectedAuth = decisions.find((d) => d.kind === "sessfork-auth" && d.choice !== null && d.choice !== 0);
+  if (rejectedAuth) {
+    const message = formatReceiptMessage("已按你的决定跳过任务（未同步浏览器登录态）");
+    return { status: "cancelled_by_human", message, commandResults, desktopResults };
+  }
+  const rejectedDesktop = decisions.find(
+    (d) => d.kind === "zero-focus-approval" && d.choice !== null && d.choice !== 0,
+  );
+  if (rejectedDesktop) {
+    const label = sanitizeUntrustedText(rejectedDesktop.label ?? rejectedDesktop.stepId ?? "高风险操作", 80);
+    const message = formatReceiptMessage(`已按你的决定取消高风险桌面操作（${label}）`);
+    return { status: "cancelled_by_human", message, commandResults, desktopResults };
+  }
+
+  // Extract human-approved fingerprints STRICTLY from hub-delivered `context.answers` (never `context.events`).
+  const trustedApprovals = extractTrustedApprovals(input.context.answers ?? []);
+  const approvedFingerprints = trustedApprovals.map((item) => item.fingerprint);
+  const resumeStepId = trustedApprovals.at(-1)?.stepId ?? null;
+
+  // Stage 1: sessfork domain-scoped preflight (zero raw cookie/token reads)
+  let preflight: SessforkPreflightResult | undefined;
+  if (input.plan.requiredDomains && input.plan.requiredDomains.length > 0) {
+    preflight = checkSessforkPreflight(input.plan.requiredDomains, {
+      sessforkBinary: input.binaries?.sessfork,
+      env,
+    });
+    if (!preflight.ready) {
+      const receipt: AutoloopReceipt = preflight.askCard ? { ask: [preflight.askCard] } : {};
+      const firstLine = `待你处理：需要先同步浏览器登录态（${preflight.missingDomains.join("、")}）`;
+      return {
+        status: "approval_required",
+        message: formatReceiptMessage(firstLine, receipt),
+        receipt,
+        preflight,
+        commandResults,
+        desktopResults,
+      };
+    }
+  }
+
+  // Stage 2: Optional sandboxed / RTK-compressed command steps (skipped when resuming directly at a pending desktop approval)
+  if (!resumeStepId && input.plan.commands && input.plan.commands.length > 0) {
+    for (const cmdStep of input.plan.commands) {
+      if (cmdStep.sandbox) {
+        const res = runInMicrosandbox(
+          {
+            image: cmdStep.sandbox.image,
+            sandboxName: cmdStep.sandbox.sandboxName,
+            memoryMb: cmdStep.sandbox.memoryMb,
+            cpus: cmdStep.sandbox.cpus,
+            command: cmdStep.command,
+          },
+          {
+            cwd: input.cwd,
+            env,
+            msbBinary: input.binaries?.msb,
+            rtkBinary: input.binaries?.rtk,
+            compressWithRtk: cmdStep.compressWithRtk ?? !cmdStep.raw,
+            timeoutMs: cmdStep.timeoutMs,
+          },
+        );
+        commandResults.push({ id: cmdStep.id, result: res });
+        if (!res.ok) {
+          const reason =
+            res.errorCode === "MSB_UNAVAILABLE"
+              ? "缺少 microsandbox 隔离环境，已拒绝在宿主机裸跑不可信命令"
+              : `沙箱命令 ${cmdStep.id} 失败（退出码 ${res.exitCode}）`;
+          return {
+            status: "failed",
+            message: formatReceiptMessage(`没跑成：${reason}`),
+            preflight,
+            commandResults,
+            desktopResults,
+          };
+        }
+      } else {
+        const res = runWithRtk(cmdStep.command, {
+          cwd: input.cwd,
+          env,
+          raw: cmdStep.raw,
+          rtkBinary: input.binaries?.rtk,
+          timeoutMs: cmdStep.timeoutMs,
+        });
+        commandResults.push({ id: cmdStep.id, result: res });
+        if (res.exitCode !== 0) {
+          return {
+            status: "failed",
+            message: formatReceiptMessage(`没跑成：命令 ${cmdStep.id} 失败（退出码 ${res.exitCode}）`),
+            preflight,
+            commandResults,
+            desktopResults,
+          };
+        }
+      }
+    }
+  }
+
+  // Stage 3: agent-desktop Accessibility Tree steps (fresh snapshot + STALE_REF & high-risk guard)
+  if (input.plan.desktopSteps && input.plan.desktopSteps.length > 0) {
+    let snapshot: AccessibilitySnapshot;
+    try {
+      snapshot = takeDesktopSnapshot({
+        app: input.plan.desktopApp,
+        desktopBinary: input.binaries?.desktop,
+        env,
+      });
+    } catch (error) {
+      return {
+        status: "failed",
+        message: formatReceiptMessage(`没跑成：读取桌面无障碍快照失败（${sanitizeUntrustedText((error as Error).message, 160)}）`),
+        preflight,
+        commandResults,
+        desktopResults,
+      };
+    }
+
+    // On resume after human approval, preserve completed work and start from the approved step.
+    let startIndex = 0;
+    if (resumeStepId) {
+      const idx = input.plan.desktopSteps.findIndex((s) => s.id === resumeStepId);
+      if (idx >= 0) startIndex = idx;
+    }
+
+    for (let i = startIndex; i < input.plan.desktopSteps.length; i++) {
+      const step = input.plan.desktopSteps[i];
+      const { ref } = resolveStepElement(step, snapshot);
+      const result = executeDesktopAction(
+        {
+          kind: step.kind,
+          ref,
+          text: step.text,
+          key: step.key,
+        },
+        snapshot,
+        {
+          access: input.access,
+          approvedFingerprints,
+          stepId: step.id,
+          desktopBinary: input.binaries?.desktop,
+          env,
+        },
+      );
+      desktopResults.push({ id: step.id, result });
+
+      if (result.status === "approval_required") {
+        const receipt: AutoloopReceipt = { ask: [result.askCard] };
+        const safeLabel = sanitizeUntrustedText(result.decision.element?.label ?? step.id, 80);
+        return {
+          status: "approval_required",
+          message: formatReceiptMessage(`待你处理：确认桌面高风险操作（${safeLabel}）`, receipt),
+          receipt,
+          preflight,
+          commandResults,
+          desktopResults,
+        };
+      }
+
+      if (result.status === "stale_ref") {
+        return {
+          status: "stale_ref",
+          message: formatReceiptMessage(`没跑成：桌面界面已变化（${result.errorCode}），已停止盲点，待下一轮重新快照`),
+          preflight,
+          commandResults,
+          desktopResults,
+        };
+      }
+
+      if (result.status === "denied") {
+        if (result.decision.code === "STALE_REF" || result.decision.code === "INVALID_ARGS") {
+          return {
+            status: "stale_ref",
+            message: formatReceiptMessage(`没跑成：控件引用失效（${result.decision.code}），已停止执行`),
+            preflight,
+            commandResults,
+            desktopResults,
+          };
+        }
+        return {
+          status: "denied",
+          message: formatReceiptMessage(
+            `待你处理：安全策略已拦截步骤 ${step.id}（${result.decision.code}）`,
+            {
+              notice: [
+                {
+                  title: `已拦截受保护桌面操作（${result.decision.code}）`,
+                  text: sanitizeUntrustedText(result.decision.reason, 500),
+                  fyi: true,
+                },
+              ],
+            },
+          ),
+          preflight,
+          commandResults,
+          desktopResults,
+        };
+      }
+
+      if (result.status === "failed") {
+        return {
+          status: "failed",
+          message: formatReceiptMessage(`没跑成：桌面步骤 ${step.id} 执行失败（退出码 ${result.exitCode}）`),
+          preflight,
+          commandResults,
+          desktopResults,
+        };
+      }
+    }
+  }
+
+  const summary = `已完成计划「${sanitizeUntrustedText(input.plan.name, 80)}」（命令 ${commandResults.length} 项，桌面操作 ${desktopResults.length} 项）`;
+  return {
+    status: "done",
+    message: formatReceiptMessage(summary),
+    preflight,
+    commandResults,
+    desktopResults,
+  };
+}

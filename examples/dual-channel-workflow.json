@@ -1,0 +1,30 @@
+{
+  "name": "github-to-desktop-reconciliation",
+  "requiredDomains": ["github.com"],
+  "commands": [
+    {
+      "id": "summarize-diff-in-sandbox",
+      "sandbox": {
+        "image": "alpine:3.20",
+        "memoryMb": 256,
+        "cpus": 1
+      },
+      "command": ["echo", "Reconciled PR #402 invoice total: $199.00"],
+      "compressWithRtk": true
+    }
+  ],
+  "desktopApp": "ExpensePortal",
+  "desktopSteps": [
+    {
+      "id": "fill-reference",
+      "kind": "type",
+      "targetLabel": "Invoice Reference",
+      "text": "PR-402-RECONCILED"
+    },
+    {
+      "id": "submit-expense",
+      "kind": "click",
+      "targetLabel": "Submit Expense"
+    }
+  ]
+}

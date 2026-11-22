@@ -1,0 +1,42 @@
+{
+  "name": "zero-focus-kit",
+  "version": "0.1.0",
+  "description": "Zero-Focus Agent Kit: unify sessfork (headless Chrome auth), agent-desktop (OS Accessibility Tree + STALE_REF guard), microsandbox (microVM exec), rtk (OSS token compression), and agent-autoloop human-in-the-loop approval cards with zero runtime dependencies.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "zero-focus": "bin/zero-focus.ts"
+  },
+  "exports": {
+    ".": "./src/bridge.ts",
+    "./policy": "./src/policy.ts",
+    "./rtk": "./src/rtk.ts",
+    "./microsandbox": "./src/microsandbox.ts",
+    "./sessfork": "./src/sessfork.ts",
+    "./desktop": "./src/desktop.ts",
+    "./receipt": "./src/receipt.ts",
+    "./doctor": "./src/doctor.ts",
+    "./plugins/zero-focus-agent": "./plugins/zero-focus-agent/agent.ts",
+    "./plugins/zero-focus-source": "./plugins/zero-focus-source/source.ts"
+  },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
+    "doctor": "node --disable-warning=ExperimentalWarning bin/zero-focus.ts doctor",
+    "demo": "node --disable-warning=ExperimentalWarning examples/run-dual-channel-demo.ts",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-autoloop",
+    "sessfork",
+    "agent-desktop",
+    "microsandbox",
+    "rtk",
+    "human-in-the-loop",
+    "accessibility-tree",
+    "zero-dependencies"
+  ]
+}
