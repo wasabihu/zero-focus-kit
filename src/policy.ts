@@ -165,7 +165,8 @@ export function classifyDesktopAction(
     };
   }
 
-  const isMutating = action.kind === "click" || action.kind === "type" || action.kind === "press";
+  const isMutating =
+    action.kind === "click" || action.kind === "type" || action.kind === "set-value" || action.kind === "press";
 
   if (options.access === "read" && isMutating) {
     return {

@@ -16,17 +16,34 @@ import type {
 } from "./types.ts";
 
 type RawTreeNode = {
+  ref_id?: unknown;
   ref?: unknown;
   role?: unknown;
   label?: unknown;
   title?: unknown;
   name?: unknown;
+  description?: unknown;
   value?: unknown;
   enabled?: unknown;
   secure?: unknown;
   sensitive?: unknown;
+  states?: unknown;
   children?: unknown;
 };
+
+type EnvelopeError = {
+  code?: unknown;
+  message?: unknown;
+  disposition?: {
+    delivery?: unknown;
+    retry?: unknown;
+  };
+};
+
+function hasStateToken(states: unknown, token: string): boolean {
+  if (!Array.isArray(states)) return false;
+  return states.some((item) => typeof item === "string" && item.trim().toLowerCase() === token);
+}
 
 function collectElements(node: unknown, out: AccessibilityElement[]): void {
   if (!node || typeof node !== "object") return;
@@ -35,15 +52,30 @@ function collectElements(node: unknown, out: AccessibilityElement[]): void {
     return;
   }
   const raw = node as RawTreeNode;
-  if (typeof raw.ref === "string" && raw.ref.trim()) {
-    const labelSource = raw.label ?? raw.title ?? raw.name ?? "";
+  const rawRef =
+    typeof raw.ref_id === "string" && raw.ref_id.trim()
+      ? raw.ref_id.trim()
+      : typeof raw.ref === "string" && raw.ref.trim()
+        ? raw.ref.trim()
+        : null;
+  if (rawRef) {
+    const labelSource = raw.label ?? raw.title ?? raw.name ?? raw.description ?? "";
+    const disabledByState = hasStateToken(raw.states, "disabled");
+    const secureByState = hasStateToken(raw.states, "secure");
+    const enabled =
+      raw.enabled === false || disabledByState
+        ? false
+        : typeof raw.enabled === "boolean"
+          ? raw.enabled
+          : undefined;
+    const secure = raw.secure === true || secureByState ? true : typeof raw.secure === "boolean" ? raw.secure : undefined;
     out.push({
-      ref: raw.ref.trim(),
+      ref: rawRef,
       role: typeof raw.role === "string" ? raw.role : "AXUnknown",
       label: typeof labelSource === "string" ? labelSource : String(labelSource),
       ...(typeof raw.value === "string" && { value: raw.value }),
-      ...(typeof raw.enabled === "boolean" && { enabled: raw.enabled }),
-      ...(typeof raw.secure === "boolean" && { secure: raw.secure }),
+      ...(enabled !== undefined && { enabled }),
+      ...(secure !== undefined && { secure }),
       ...(typeof raw.sensitive === "boolean" && { sensitive: raw.sensitive }),
     });
   }
@@ -52,33 +84,85 @@ function collectElements(node: unknown, out: AccessibilityElement[]): void {
   }
 }
 
+function extractWindowMeta(rawWindow: unknown): { window?: string; windowId?: string } {
+  if (typeof rawWindow === "string" && rawWindow.trim()) {
+    return { window: rawWindow };
+  }
+  if (rawWindow && typeof rawWindow === "object" && !Array.isArray(rawWindow)) {
+    const win = rawWindow as Record<string, unknown>;
+    const windowId = typeof win.id === "string" && win.id.trim() ? win.id.trim() : undefined;
+    const title = typeof win.title === "string" && win.title.trim() ? win.title : undefined;
+    return {
+      ...(title || windowId ? { window: title ?? windowId } : {}),
+      ...(windowId && { windowId }),
+    };
+  }
+  return {};
+}
+
+function tryParseJsonObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseAccessibilitySnapshot(rawJson: string): AccessibilitySnapshot {
-  const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  const root = JSON.parse(rawJson) as Record<string, unknown>;
+  if (root.ok === false) {
+    const err = (root.error ?? {}) as EnvelopeError;
+    const code = typeof err.code === "string" ? err.code : "SNAPSHOT_FAILED";
+    const msg = typeof err.message === "string" ? err.message : "agent-desktop snapshot returned ok:false";
+    throw new Error(`${code}: ${msg}`);
+  }
+
+  // Real agent-desktop v1.3+ wraps output in { version, ok, command, data: { snapshot_id, tree, ... } }.
+  // Also preserve compatibility with unwrapped flat snapshot fixtures.
+  const payload =
+    root.data && typeof root.data === "object" && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root;
+
   const snapshotId =
-    (typeof parsed.snapshotId === "string" && parsed.snapshotId) ||
-    (typeof parsed.snapshot_id === "string" && parsed.snapshot_id) ||
-    (typeof parsed.id === "string" && parsed.id);
+    (typeof payload.snapshot_id === "string" && payload.snapshot_id) ||
+    (typeof payload.snapshotId === "string" && payload.snapshotId) ||
+    (typeof payload.id === "string" && payload.id);
 
   if (!snapshotId) {
-    throw new Error("agent-desktop snapshot JSON missing snapshotId / snapshot_id");
+    throw new Error("agent-desktop snapshot JSON missing snapshot_id / snapshotId");
   }
 
   const elements: AccessibilityElement[] = [];
-  if (Array.isArray(parsed.elements)) collectElements(parsed.elements, elements);
-  if (parsed.tree) collectElements(parsed.tree, elements);
-  if (parsed.root) collectElements(parsed.root, elements);
-  if (Array.isArray(parsed.nodes)) collectElements(parsed.nodes, elements);
+  if (Array.isArray(payload.elements)) collectElements(payload.elements, elements);
+  if (payload.tree) collectElements(payload.tree, elements);
+  if (payload.root) collectElements(payload.root, elements);
+  if (Array.isArray(payload.nodes)) collectElements(payload.nodes, elements);
+
+  const windowMeta = extractWindowMeta(payload.window);
 
   return {
     snapshotId,
-    ...(typeof parsed.app === "string" && { app: parsed.app }),
-    ...(typeof parsed.window === "string" && { window: parsed.window }),
+    ...(typeof payload.app === "string" && { app: payload.app }),
+    ...windowMeta,
+    ...(typeof payload.complete === "boolean" && { complete: payload.complete }),
     elements,
   };
 }
 
 export type SnapshotOptions = {
   app?: string;
+  windowId?: string;
+  surface?: string;
+  interactiveOnly?: boolean;
+  compact?: boolean;
+  skeleton?: boolean;
+  session?: string;
   desktopBinary?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
@@ -99,8 +183,15 @@ function resolveDesktopBinary(explicit?: string, pathEnv?: string): string {
 export function takeDesktopSnapshot(options: SnapshotOptions = {}): AccessibilitySnapshot {
   const env = options.env ?? process.env;
   const binary = resolveDesktopBinary(options.desktopBinary, env.PATH);
-  const args = ["snapshot", "--json"];
+  // agent-desktop always outputs a JSON envelope by default; passing --json is rejected as INVALID_ARGS.
+  const args = ["snapshot"];
+  if (options.session) args.push("--session", options.session);
   if (options.app) args.push("--app", options.app);
+  if (options.windowId) args.push("--window-id", options.windowId);
+  if (options.surface) args.push("--surface", options.surface);
+  if (options.interactiveOnly) args.push("-i");
+  if (options.compact) args.push("--compact");
+  if (options.skeleton) args.push("--skeleton");
 
   const proc = spawnSync(binary, args, {
     env,
@@ -109,7 +200,13 @@ export function takeDesktopSnapshot(options: SnapshotOptions = {}): Accessibilit
     shell: false,
   });
   if (proc.status !== 0) {
-    throw new Error(`agent-desktop snapshot failed (exit ${proc.status ?? 1}): ${(proc.stderr || proc.stdout).trim()}`);
+    const parsed = tryParseJsonObject(proc.stdout ?? "") ?? tryParseJsonObject(proc.stderr ?? "");
+    const err = (parsed?.error ?? null) as EnvelopeError | null;
+    const detail =
+      err && typeof err.code === "string"
+        ? `${err.code}: ${typeof err.message === "string" ? err.message : ""}`.trim()
+        : (proc.stderr || proc.stdout || "").trim();
+    throw new Error(`agent-desktop snapshot failed (exit ${proc.status ?? 1}): ${detail}`);
   }
   return parseAccessibilitySnapshot(proc.stdout);
 }
@@ -152,10 +249,13 @@ export type ExecuteDesktopOptions = {
   access: AccessMode;
   approvedFingerprints?: ElementFingerprint[];
   stepId?: string;
+  session?: string;
   desktopBinary?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 };
+
+export type StaleDesktopErrorCode = "STALE_REF" | "SNAPSHOT_NOT_FOUND" | "AMBIGUOUS_TARGET" | "INVALID_ARGS";
 
 export type ExecuteDesktopResult =
   | {
@@ -178,7 +278,7 @@ export type ExecuteDesktopResult =
     }
   | {
       status: "stale_ref";
-      errorCode: "STALE_REF" | "AMBIGUOUS_TARGET" | "INVALID_ARGS";
+      errorCode: StaleDesktopErrorCode;
       decision: PolicyDecision;
       retryAllowed: false;
       exitCode: number;
@@ -195,12 +295,81 @@ export type ExecuteDesktopResult =
       stderr: string;
     };
 
-function detectRuntimeErrorCode(stdout: string, stderr: string): "STALE_REF" | "AMBIGUOUS_TARGET" | "INVALID_ARGS" | null {
+const STALE_ERROR_CODES = new Set<StaleDesktopErrorCode>([
+  "STALE_REF",
+  "SNAPSHOT_NOT_FOUND",
+  "AMBIGUOUS_TARGET",
+  "INVALID_ARGS",
+]);
+
+function detectRuntimeErrorCode(stdout: string, stderr: string): StaleDesktopErrorCode | null {
+  const envelope = tryParseJsonObject(stdout) ?? tryParseJsonObject(stderr);
+  const err = (envelope?.error ?? envelope) as EnvelopeError | null;
+  if (err && typeof err.code === "string" && STALE_ERROR_CODES.has(err.code as StaleDesktopErrorCode)) {
+    return err.code as StaleDesktopErrorCode;
+  }
   const combined = `${stderr}\n${stdout}`;
   if (/\bSTALE_REF\b/.test(combined)) return "STALE_REF";
+  if (/\bSNAPSHOT_NOT_FOUND\b/.test(combined)) return "SNAPSHOT_NOT_FOUND";
   if (/\bAMBIGUOUS_TARGET\b/.test(combined)) return "AMBIGUOUS_TARGET";
   if (/\bINVALID_ARGS\b/.test(combined)) return "INVALID_ARGS";
   return null;
+}
+
+function invokeDesktopOnce(
+  binary: string,
+  argv: string[],
+  decision: PolicyDecision,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  stdinInput?: string,
+): ExecuteDesktopResult {
+  // Execute ONCE: never blindly retry on STALE_REF — caller must observe a fresh snapshot first.
+  const proc = spawnSync(binary, argv, {
+    env,
+    input: stdinInput,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    shell: false,
+  });
+
+  const stdout = proc.stdout ?? "";
+  const stderr = proc.stderr || (proc.error ? proc.error.message : "");
+  const exitCode = typeof proc.status === "number" ? proc.status : 1;
+
+  const runtimeErr = detectRuntimeErrorCode(stdout, stderr);
+  if (runtimeErr) {
+    return {
+      status: "stale_ref",
+      errorCode: runtimeErr,
+      decision,
+      retryAllowed: false,
+      exitCode,
+      stdout,
+      stderr,
+    };
+  }
+
+  const envelope = tryParseJsonObject(stdout);
+  if (exitCode !== 0 || envelope?.ok === false) {
+    return {
+      status: "failed",
+      errorCode: "EXEC_FAILED",
+      decision,
+      retryAllowed: false,
+      exitCode: exitCode === 0 ? 1 : exitCode,
+      stdout,
+      stderr,
+    };
+  }
+
+  return {
+    status: "executed",
+    decision,
+    exitCode: 0,
+    stdout,
+    stderr,
+  };
 }
 
 export function executeDesktopAction(
@@ -227,6 +396,7 @@ export function executeDesktopAction(
   }
 
   const env = options.env ?? process.env;
+  const timeoutMs = options.timeoutMs ?? 20_000;
   let binary: string;
   try {
     binary = resolveDesktopBinary(options.desktopBinary, env.PATH);
@@ -242,78 +412,69 @@ export function executeDesktopAction(
     };
   }
 
+  const sessionPrefix = options.session ? ["--session", options.session] : [];
+
+  if (action.kind === "press") {
+    // agent-desktop v1.3+ `press` accepts `--window-id` or `--app` + `<COMBO>`, never `<REF>`.
+    // Focus the verified ref first, then send a scoped headless key combo to that window/app.
+    const scopeArgs = snapshot.windowId
+      ? ["--window-id", snapshot.windowId]
+      : snapshot.app
+        ? ["--app", snapshot.app]
+        : null;
+    if (!scopeArgs) {
+      return {
+        status: "stale_ref",
+        errorCode: "INVALID_ARGS",
+        decision,
+        retryAllowed: false,
+        exitCode: 2,
+        stdout: "",
+        stderr: "Headless press requires snapshot.windowId or snapshot.app for scoped delivery",
+      };
+    }
+
+    const focusResult = invokeDesktopOnce(binary, [...sessionPrefix, "focus", action.ref!], decision, env, timeoutMs);
+    if (focusResult.status !== "executed") {
+      return focusResult;
+    }
+
+    const combo = (action.key ?? "return").trim().toLowerCase() || "return";
+    return invokeDesktopOnce(binary, [...sessionPrefix, "press", ...scopeArgs, combo], decision, env, timeoutMs);
+  }
+
   let argv: string[];
   let stdinInput: string | undefined;
 
   switch (action.kind) {
     case "snapshot":
-      argv = ["snapshot", "--json"];
+      argv = [...sessionPrefix, "snapshot"];
       break;
     case "click":
-      argv = ["click", action.ref!];
+      argv = [...sessionPrefix, "click", action.ref!];
       break;
     case "type":
       // Always pipe typed text over stdin so sensitive/user content never appears in process argv (`ps`).
-      argv = ["type", action.ref!, "--stdin"];
+      argv = [...sessionPrefix, "type", action.ref!, "--stdin"];
       stdinInput = action.text ?? "";
       break;
-    case "press":
-      argv = ["press", action.ref!, action.key ?? "Return"];
+    case "set-value":
+      // Semantic value write via accessibility attribute (works headless on both macOS and Windows).
+      argv = [...sessionPrefix, "set-value", action.ref!, "--stdin"];
+      stdinInput = action.text ?? "";
       break;
     case "read":
-      argv = ["read", action.ref!];
+      argv = [...sessionPrefix, "get", action.ref!, "--property", "text"];
       break;
     case "focus":
-      argv = ["focus", action.ref!];
+      argv = [...sessionPrefix, "focus", action.ref!];
       break;
     case "scroll":
-      argv = ["scroll", action.ref!];
+      argv = [...sessionPrefix, "scroll", action.ref!];
+      if (action.direction) argv.push("--direction", action.direction);
+      if (action.amount !== undefined) argv.push("--amount", String(action.amount));
       break;
   }
 
-  // Execute ONCE: never blindly retry on STALE_REF — caller must observe a fresh snapshot first.
-  const proc = spawnSync(binary, argv, {
-    env,
-    input: stdinInput,
-    encoding: "utf8",
-    timeout: options.timeoutMs ?? 20_000,
-    shell: false,
-  });
-
-  const stdout = proc.stdout ?? "";
-  const stderr = proc.stderr || (proc.error ? proc.error.message : "");
-  const exitCode = typeof proc.status === "number" ? proc.status : 1;
-
-  const runtimeErr = detectRuntimeErrorCode(stdout, stderr);
-  if (runtimeErr) {
-    return {
-      status: "stale_ref",
-      errorCode: runtimeErr,
-      decision,
-      retryAllowed: false,
-      exitCode,
-      stdout,
-      stderr,
-    };
-  }
-
-  if (exitCode !== 0) {
-    return {
-      status: "failed",
-      errorCode: "EXEC_FAILED",
-      decision,
-      retryAllowed: false,
-      exitCode,
-      stdout,
-      stderr,
-    };
-  }
-
-  return {
-    status: "executed",
-    decision,
-    exitCode: 0,
-    stdout,
-    stderr,
-  };
+  return invokeDesktopOnce(binary, argv, decision, env, timeoutMs, stdinInput);
 }

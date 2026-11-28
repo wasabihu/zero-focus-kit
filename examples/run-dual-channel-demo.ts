@@ -60,24 +60,44 @@ try {
     "agent-desktop",
     `
     const fs = require("node:fs");
+    if (process.argv.includes("--json")) {
+      console.log(JSON.stringify({
+        version: "2.6",
+        ok: false,
+        command: process.argv[2] || "unknown",
+        error: { code: "INVALID_ARGS", message: "unexpected argument '--json' found" }
+      }));
+      process.exit(2);
+    }
     if (process.argv[2] === "snapshot") {
       const seq = fs.existsSync(${JSON.stringify(snapCounter)}) ? Number(fs.readFileSync(${JSON.stringify(snapCounter)}, "utf8")) + 1 : 1;
       fs.writeFileSync(${JSON.stringify(snapCounter)}, String(seq));
       const sid = "snap_" + seq;
       console.log(JSON.stringify({
-        snapshotId: sid,
-        app: "ExpensePortal",
-        window: "Reconciliation",
-        elements: [
-          { ref: "@" + sid + ":e1", role: "AXTextField", label: "Invoice Reference", enabled: true },
-          { ref: "@" + sid + ":e2", role: "AXButton", label: "Submit Expense", enabled: true }
-        ]
+        version: "2.6",
+        ok: true,
+        command: "snapshot",
+        data: {
+          snapshot_id: sid,
+          app: "ExpensePortal",
+          window: { id: "w-402", title: "Reconciliation" },
+          complete: true,
+          ref_count: 2,
+          tree: {
+            role: "window",
+            name: "Reconciliation",
+            children: [
+              { ref_id: "@" + sid + ":e1", role: "textfield", name: "Invoice Reference" },
+              { ref_id: "@" + sid + ":e2", role: "button", name: "Submit Expense" }
+            ]
+          }
+        }
       }));
       process.exit(0);
     }
     const stdin = process.argv.includes("--stdin") ? fs.readFileSync(0, "utf8") : null;
     fs.appendFileSync(${JSON.stringify(actionAudit)}, JSON.stringify({ argv: process.argv.slice(2), stdin }) + "\\n");
-    console.log(JSON.stringify({ ok: true }));
+    console.log(JSON.stringify({ version: "2.6", ok: true, command: process.argv[2], data: {} }));
     `,
   );
 

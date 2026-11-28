@@ -205,6 +205,8 @@ export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcom
     try {
       snapshot = takeDesktopSnapshot({
         app: input.plan.desktopApp,
+        windowId: input.plan.desktopWindowId,
+        surface: input.plan.desktopSurface,
         desktopBinary: input.binaries?.desktop,
         env,
       });
@@ -234,6 +236,8 @@ export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcom
           ref,
           text: step.text,
           key: step.key,
+          direction: step.direction,
+          amount: step.amount,
         },
         snapshot,
         {

@@ -16,16 +16,22 @@ export type AccessibilitySnapshot = {
   snapshotId: string;
   app?: string;
   window?: string;
+  windowId?: string;
+  complete?: boolean;
   elements: AccessibilityElement[];
 };
 
-export type DesktopActionKind = "snapshot" | "read" | "click" | "type" | "press" | "focus" | "scroll";
+export type DesktopActionKind = "snapshot" | "read" | "click" | "type" | "set-value" | "press" | "focus" | "scroll";
+
+export type ScrollDirection = "up" | "down" | "left" | "right";
 
 export type DesktopAction = {
   kind: DesktopActionKind;
   ref?: string;
   text?: string;
   key?: string;
+  direction?: ScrollDirection;
+  amount?: number;
 };
 
 export type ElementFingerprint = {
@@ -156,6 +162,8 @@ export type DesktopStepSpec = {
   ref?: string;
   text?: string;
   key?: string;
+  direction?: ScrollDirection;
+  amount?: number;
 };
 
 export type WorkflowPlan = {
@@ -163,6 +171,8 @@ export type WorkflowPlan = {
   requiredDomains?: string[];
   commands?: CommandStepSpec[];
   desktopApp?: string;
+  desktopWindowId?: string;
+  desktopSurface?: string;
   desktopSteps?: DesktopStepSpec[];
 };
 
