@@ -88,22 +88,31 @@ node --disable-warning=ExperimentalWarning bin/zero-focus.ts exec --sandbox alpi
 
 ---
 
-## Using as `agent-autoloop` External Plugins
+## Using as an `agent-autoloop` External Plugin
 
-Zero-Focus ships two protocol-compliant plugins following `plugins/<name>/{agent,source}.ts`:
-
-- `plugins/zero-focus-agent/agent.ts` — Agent adapter implementing `command(turn)`, `read(stdout, code, stderr)`, `link(session)`, and `check(program)` with NDJSON streaming (`started: true` emitted immediately so mid-turn kills retry in-session).
-- `plugins/zero-focus-source/source.ts` — Synchronous HMAC-SHA256 (`timingSafeEqual`) webhook source adapter translating signed JSON triggers into validated `agent-autoloop` events.
-
-Link both plugins into your `agent-autoloop` home directory:
+Zero-Focus exposes root `agent.ts` and `source.ts` entrypoints so it installs directly with a single `agent-autoloop add` command:
 
 ```bash
-mkdir -p ~/.agent-autoloop/plugins
-ln -s "$(pwd)/plugins/zero-focus-agent"  ~/.agent-autoloop/plugins/zero-focus-agent
-ln -s "$(pwd)/plugins/zero-focus-source" ~/.agent-autoloop/plugins/zero-focus-source
+agent-autoloop add https://github.com/wasabihu/zero-focus-kit
 ```
 
-Then configure your rule in `rules.json` (see [examples/rules.zero-focus.json](examples/rules.zero-focus.json)) and add `AGENT_AUTOLOOP_SECRET_ZEROFOCUS=<your-secret>` to `secrets.env`.
+This installs both adapters under `~/.agent-autoloop/plugins/zero-focus-kit/`:
+
+- `agent.ts` → `plugins/zero-focus-agent/agent.ts` — Agent adapter implementing `command(turn)`, `read(stdout, code, stderr)`, `link(session)`, and `check(program)` with NDJSON streaming (`started: true` emitted immediately so mid-turn kills retry in-session). Optional trusted `--desktop-bin` / `--sessfork-bin` flags can also be passed in `rules.json` `command`.
+- `source.ts` → `plugins/zero-focus-source/source.ts` — Synchronous HMAC-SHA256 (`timingSafeEqual`) webhook source adapter translating signed JSON triggers into validated `agent-autoloop` events.
+
+Reference `"adapter": "zero-focus-kit"` and `"use": "zero-focus-kit"` in `rules.json` (see [examples/rules.zero-focus.json](examples/rules.zero-focus.json)), and add `AGENT_AUTOLOOP_SECRET_ZEROFOCUS=<your-secret>` to `secrets.env`.
+
+> Prefer separate plugin names? Symlinking `plugins/zero-focus-agent` and `plugins/zero-focus-source` into `~/.agent-autoloop/plugins/` also remains supported.
+
+---
+
+## Verified Scope & Optional Dependencies
+
+All four external CLIs (`sessfork`, `agent-desktop`, `microsandbox`, `rtk`) are optional and follow explicit safety contracts when absent (`microsandbox` fails closed; `sessfork` emits a non-blocking `ask` card; `rtk` falls back to direct execution).
+
+- **Verified live**: macOS (Apple Silicon) + Node 24 + `agent-desktop v1.3.1` read-only accessibility snapshots/reads + `rtk` OSS mode + real isolated `agent-autoloop` hub (`agent-autoloop add` and two-turn approval card flow).
+- **Unit / contract tested**: Windows & cross-platform CLI framing, `STALE_REF` / `SNAPSHOT_NOT_FOUND` hard-stops, UI drift protection, HMAC verification, fail-closed `microsandbox`, and Python bridge round-trips (`npm test` runs cleanly with zero external binaries required).
 
 ---
 

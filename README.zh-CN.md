@@ -46,15 +46,20 @@ npm test
 
 ## 接入 `agent-autoloop`
 
-将内置的两个合规外部插件软链到 `~/.agent-autoloop/plugins/`：
+仓库根目录已提供标准 `agent.ts` 与 `source.ts` 入口，支持通过 `agent-autoloop add` 一行安装：
 
 ```bash
-mkdir -p ~/.agent-autoloop/plugins
-ln -s "$(pwd)/plugins/zero-focus-agent"  ~/.agent-autoloop/plugins/zero-focus-agent
-ln -s "$(pwd)/plugins/zero-focus-source" ~/.agent-autoloop/plugins/zero-focus-source
+agent-autoloop add https://github.com/wasabihu/zero-focus-kit
 ```
 
-参考 [examples/rules.zero-focus.json](examples/rules.zero-focus.json) 配置规则与 `--plan` 可信计划文件，并在 `secrets.env` 中配置 `AGENT_AUTOLOOP_SECRET_ZEROFOCUS`。
+安装后在 `rules.json` 中直接填写 `"adapter": "zero-focus-kit"` 与 `"use": "zero-focus-kit"`（参考 [examples/rules.zero-focus.json](examples/rules.zero-focus.json)），并在 `secrets.env` 中配置 `AGENT_AUTOLOOP_SECRET_ZEROFOCUS`（也兼容分别软链 `plugins/zero-focus-agent` 与 `plugins/zero-focus-source`）。
+
+## 已验证范围与可选依赖说明
+
+4 个外部 CLI（`sessfork`、`agent-desktop`、`microsandbox`、`rtk`）均为可选组件，缺席时严格按安全契约降级（`microsandbox` 默认闭合硬停、`sessfork` 发非阻塞审批卡、`rtk` 安全直通）。
+
+- **已真机实测**：macOS（Apple Silicon）+ Node 24 + `agent-desktop v1.3.1` 只读快照/读取 + `rtk` OSS 模式 + 隔离临时 `agent-autoloop` 中台（含 `agent-autoloop add` 一键安装与两轮审批卡片闭环）。
+- **已自动化单测覆盖**：跨平台命令编排、`STALE_REF` / `SNAPSHOT_NOT_FOUND` 硬停、界面漂移拦击、HMAC 验签、闭合沙箱与 Python 桥接（无任何外部 CLI 时 `npm test` 也可独立全绿通过）。
 
 ## 许可证
 

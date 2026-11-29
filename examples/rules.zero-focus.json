@@ -4,14 +4,14 @@
   "sources": {
     "zerofocus": {
       "name": "Zero-Focus Trigger",
-      "adapter": "zero-focus-source"
+      "adapter": "zero-focus-kit"
     }
   },
   "agents": {
     "zero-focus": {
       "name": "Zero-Focus Orchestrator",
       "worker": "mac-local",
-      "use": "zero-focus-agent",
+      "use": "zero-focus-kit",
       "access": "edit",
       "command": ["--plan", "/ABSOLUTE/PATH/TO/zero-focus-kit/examples/dual-channel-workflow.json"]
     }

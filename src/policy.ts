@@ -82,8 +82,9 @@ export function extractTrustedApprovals(answers: ContextAnswer[]): TrustedApprov
         cardId: answer.card,
         fingerprint: { app: fp.app.trim(), role: fp.role.trim(), label: fp.label.trim() },
       });
-    } catch {
-      // Non-JSON `about` belongs to other rules/cards; ignore safely.
+    } catch (error) {
+      // Non-JSON `about` belongs to other rules/cards; ignore SyntaxError safely.
+      if (!(error instanceof SyntaxError)) throw error;
     }
   }
   return approved;

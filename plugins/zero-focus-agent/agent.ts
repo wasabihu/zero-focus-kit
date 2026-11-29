@@ -87,8 +87,9 @@ export default {
         if (msg.usage && typeof msg.usage === "object" && !Array.isArray(msg.usage)) {
           usage = msg.usage as Usage;
         }
-      } catch {
+      } catch (error) {
         // Ignore partial or non-JSON lines while the runner is still streaming.
+        if (!(error instanceof SyntaxError)) throw error;
       }
     }
 

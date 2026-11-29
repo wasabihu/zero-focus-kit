@@ -5,11 +5,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import rootAgent from "../agent.ts";
+import rootSource from "../source.ts";
 import zeroFocusAgent from "../plugins/zero-focus-agent/agent.ts";
 import zeroFocusSource from "../plugins/zero-focus-source/source.ts";
 import { runZeroFocusTurn } from "../src/bridge.ts";
@@ -578,3 +580,139 @@ test("plugins/zero-focus-source/source.ts verifies HMAC-SHA256 with timingSafeEq
     zeroFocusSource({ headers: { "x-zero-focus-signature": sign(badSubjectBody) }, body: badSubjectBody, secret }),
   );
 });
+
+test("root agent.ts and source.ts re-export protocol entrypoints for `agent-autoloop add`", () => {
+  assert.equal(rootAgent, zeroFocusAgent);
+  assert.equal(rootSource, zeroFocusSource);
+});
+
+test(
+  "agent-autoloop add installs zero-focus-kit from git and runs root agent.ts + source.ts in an isolated hub",
+  { skip: !realAutoloop && "agent-autoloop CLI not installed" },
+  async () => {
+    const repoRoot = join(import.meta.dirname, "..");
+    const fakeGitRepo = join(scratch, "repos", "zero-focus-kit");
+    mkdirSync(fakeGitRepo, { recursive: true });
+    for (const rel of ["agent.ts", "source.ts", "package.json", "plugins", "src"]) {
+      cpSync(join(repoRoot, rel), join(fakeGitRepo, rel), { recursive: true });
+    }
+    const git = (...args: string[]) => {
+      const res = spawnSync("git", args, { cwd: fakeGitRepo, encoding: "utf8" });
+      assert.equal(res.status, 0, res.stderr);
+    };
+    git("init", "-q");
+    git("add", ".");
+    git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "init");
+
+    const home = mkdtempSync(join(scratch, "autoloop-add-home-"));
+    const work = mkdtempSync(join(scratch, "autoloop-add-work-"));
+    const runAutoloopCli = (args: string[]) =>
+      spawnSync(realAutoloop!, args, {
+        env: cleanEnv({ AGENT_AUTOLOOP_HOME: home }),
+        encoding: "utf8",
+      });
+
+    const added = runAutoloopCli(["add", fakeGitRepo]);
+    assert.equal(added.status, 0, added.stderr || added.stdout);
+    assert.equal(existsSync(join(home, "plugins", "zero-focus-kit", "agent.ts")), true);
+    assert.equal(existsSync(join(home, "plugins", "zero-focus-kit", "source.ts")), true);
+
+    const planFile = join(work, "plan.json");
+    writeFileSync(planFile, JSON.stringify({ name: "add-smoke", desktopSteps: [] }));
+    writeFileSync(
+      join(home, "rules.json"),
+      JSON.stringify({
+        sources: { zerofocus: { name: "Zero-Focus", adapter: "zero-focus-kit" } },
+        agents: {
+          zf: {
+            name: "Zero-Focus",
+            worker: "add-worker",
+            use: "zero-focus-kit",
+            access: "read",
+            command: ["--plan", planFile],
+          },
+        },
+        channels: {},
+        rules: [
+          {
+            name: "一键安装冒烟",
+            when: { source: "zerofocus", types: ["zerofocus.*"] },
+            to: "zf",
+            cwd: work,
+            prompt: "执行空计划验证安装",
+            resume: true,
+          },
+        ],
+      }),
+    );
+    const checked = runAutoloopCli(["check"]);
+    assert.equal(checked.status, 0, checked.stderr || checked.stdout);
+
+    const newKey = (kind: string, name: string) => {
+      const res = runAutoloopCli(["key", "new", kind, name]);
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout.trim().split("\n").at(-1)!;
+    };
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    await new Promise((resolve) => server.close(resolve));
+    const url = `http://127.0.0.1:${port}`;
+
+    const workerKey = newKey("worker", "add-worker");
+    const ownerKey = newKey("owner", "owner");
+    const webhookSecret = "add-e2e-secret";
+    writeFileSync(
+      join(home, "config.json"),
+      JSON.stringify({
+        url,
+        hub: { listen: `127.0.0.1:${port}` },
+        worker: { name: "add-worker", key: workerKey },
+        channels: {},
+      }),
+    );
+    writeFileSync(join(home, "secrets.env"), `AGENT_AUTOLOOP_SECRET_ZEROFOCUS=${webhookSecret}\n`);
+
+    const up = spawn(realAutoloop!, ["up"], {
+      env: cleanEnv({ AGENT_AUTOLOOP_HOME: home, SHELL: "/bin/sh" }),
+      stdio: "ignore",
+    });
+
+    const until = async <T>(label: string, fn: () => Promise<T | undefined> | T | undefined, ms = 20_000): Promise<T> => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const val = await fn();
+        if (val) return val;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      throw new Error(`timeout waiting for: ${label}`);
+    };
+
+    try {
+      await until("hub /healthz", () =>
+        fetch(`${url}/healthz`)
+          .then((r) => r.ok)
+          .catch(() => false),
+      );
+      const body = JSON.stringify({ id: "add-evt-1", kind: "ready", subject: "smoke/1", summary: "Verify add" });
+      const sig = `sha256=${createHmac("sha256", webhookSecret).update(body).digest("hex")}`;
+      const resp = await fetch(`${url}/v1/in/zerofocus`, {
+        method: "POST",
+        headers: { "x-zero-focus-signature": sig },
+        body,
+      });
+      assert.equal(resp.status, 200);
+
+      const headers = { authorization: `Bearer ${ownerKey}` };
+      await until("run completes via installed plugin", async () => {
+        const state = (await (await fetch(`${url}/v1/state`, { headers })).json()) as {
+          runs: Array<{ state: string; summary?: string }>;
+        };
+        return state.runs.find((r) => r.state === "done" && (r.summary ?? "").includes("add-smoke"));
+      });
+    } finally {
+      up.kill("SIGTERM");
+      await new Promise((resolve) => up.once("exit", resolve));
+    }
+  },
+);

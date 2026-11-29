@@ -69,8 +69,9 @@ function parseAnswerDecisions(answers: ContextAnswer[]): ParsedDecisionMeta[] {
       } else if (meta?.kind === "sessfork-auth") {
         out.push({ kind: "sessfork-auth", choice: answer.choice, chosen: answer.chosen });
       }
-    } catch {
-      // Ignore unrelated answer cards.
+    } catch (error) {
+      // Ignore unrelated non-JSON answer cards.
+      if (!(error instanceof SyntaxError)) throw error;
     }
   }
   return out;

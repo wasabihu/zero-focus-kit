@@ -51,8 +51,9 @@ function parseSessforkCounts(stdout: string): { domainsCount: number; originsCou
       domainsCount: Object.keys(parsed.domains ?? {}).length,
       originsCount: Object.keys(parsed.origins ?? {}).length,
     };
-  } catch (err) {
-    return err instanceof SyntaxError ? null : null;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
   }
 }
 

@@ -136,8 +136,9 @@ export function parseReceiptMessage(said: string): ParsedReceiptMessage {
         if (keys.length > 0 && keys.every((key) => RECEIPT_FIELDS.has(key))) {
           return { ...parsed, problem: "疑似回执的 JSON 代码块必须标记为 agent-autoloop" };
         }
-      } catch {
+      } catch (error) {
         // Ordinary non-receipt JSON is ignored.
+        if (!(error instanceof SyntaxError)) throw error;
       }
     }
     return parsed;
