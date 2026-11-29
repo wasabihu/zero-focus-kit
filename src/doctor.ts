@@ -1,6 +1,6 @@
 // `zero-focus doctor` preflight diagnostics across the 5-tool Zero-Focus stack.
 // Security invariant: NEVER reads ~/.sessfork/state.json, keys.json, ~/.agent-autoloop/config.json, secrets.env, or hub.db.
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { findExecutableOnPath, OSS_RTK_ENV, type RtkEnvPolicy } from "./rtk.ts";
 
 export type ToolStatus = {
@@ -33,6 +33,29 @@ export type DoctorReport = {
   };
 };
 
+function firstLine(stdout: string, stderr: string): string | null {
+  const text = (stdout || stderr || "").trim();
+  if (!text) return null;
+  return text.split("\n")[0]?.trim() || null;
+}
+
+function parseSessforkCounts(stdout: string): { domainsCount: number; originsCount: number } | null {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      domains?: Record<string, unknown>;
+      origins?: Record<string, unknown>;
+    };
+    return {
+      domainsCount: Object.keys(parsed.domains ?? {}).length,
+      originsCount: Object.keys(parsed.origins ?? {}).length,
+    };
+  } catch (err) {
+    return err instanceof SyntaxError ? null : null;
+  }
+}
+
 function probeVersion(binary: string, args: string[], env: NodeJS.ProcessEnv): string | null {
   const proc = spawnSync(binary, args, {
     env,
@@ -40,9 +63,29 @@ function probeVersion(binary: string, args: string[], env: NodeJS.ProcessEnv): s
     timeout: 8_000,
     shell: false,
   });
-  const text = (proc.stdout || proc.stderr || "").trim();
-  if (!text) return null;
-  return text.split("\n")[0]?.trim() || null;
+  return firstLine(proc.stdout || "", proc.stderr || "");
+}
+
+function execFileAsync(
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(binary, args, { env, encoding: "utf8", timeout: 8_000 }, (error, stdout, stderr) => {
+      const code = error && typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === "number"
+        ? ((error as unknown as { code: number }).code)
+        : error
+          ? 1
+          : 0;
+      resolve({ status: code, stdout: stdout ?? "", stderr: stderr ?? "" });
+    });
+  });
+}
+
+async function probeVersionAsync(binary: string, args: string[], env: NodeJS.ProcessEnv): Promise<string | null> {
+  const proc = await execFileAsync(binary, args, env);
+  return firstLine(proc.stdout, proc.stderr);
 }
 
 export function runDoctor(env: NodeJS.ProcessEnv = process.env): DoctorReport {
@@ -66,15 +109,10 @@ export function runDoctor(env: NodeJS.ProcessEnv = process.env): DoctorReport {
       shell: false,
     });
     if (statusProc.status === 0) {
-      try {
-        const parsed = JSON.parse(statusProc.stdout) as {
-          domains?: Record<string, unknown>;
-          origins?: Record<string, unknown>;
-        };
-        sessfork.domainsCount = Object.keys(parsed.domains ?? {}).length;
-        sessfork.originsCount = Object.keys(parsed.origins ?? {}).length;
-      } catch {
-        // Ignore unparseable status text; version probe still succeeded.
+      const counts = parseSessforkCounts(statusProc.stdout ?? "");
+      if (counts) {
+        sessfork.domainsCount = counts.domainsCount;
+        sessfork.originsCount = counts.originsCount;
       }
     }
   }
@@ -121,6 +159,97 @@ export function runDoctor(env: NodeJS.ProcessEnv = process.env): DoctorReport {
     installed: Boolean(autoloopPath),
     path: autoloopPath,
     version: autoloopPath ? probeVersion(autoloopPath, ["--version"], env) : null,
+    ...(!autoloopPath && { hint: "Install from https://github.com/KKKKhazix/agent-autoloop" }),
+  };
+
+  const tools = {
+    sessfork,
+    "agent-desktop": agentDesktop,
+    microsandbox,
+    rtk,
+    "agent-autoloop": agentAutoloop,
+  };
+  const allToolsInstalled = Object.values(tools).every((tool) => tool.installed);
+
+  return {
+    ok: nodeOk,
+    allToolsInstalled,
+    platform: process.platform,
+    arch: process.arch,
+    node: { version: process.version, major, ok: nodeOk },
+    tools,
+  };
+}
+
+export async function runDoctorAsync(env: NodeJS.ProcessEnv = process.env): Promise<DoctorReport> {
+  const major = Number(process.versions.node.split(".")[0]);
+  const nodeOk = Number.isInteger(major) && major >= 24;
+
+  const sessforkPath = findExecutableOnPath("sessfork", env.PATH);
+  const desktopPath = findExecutableOnPath("agent-desktop", env.PATH);
+  const msbPath = findExecutableOnPath("msb", env.PATH) ?? findExecutableOnPath("microsandbox", env.PATH);
+  const rtkPath = findExecutableOnPath("rtk", env.PATH);
+  const autoloopPath = findExecutableOnPath("agent-autoloop", env.PATH);
+
+  const [sessforkVersion, sessforkStatusProc, desktopVersion, msbVersion, rtkVersion, autoloopVersion] =
+    await Promise.all([
+      sessforkPath ? probeVersionAsync(sessforkPath, ["--version"], env) : Promise.resolve(null),
+      sessforkPath ? execFileAsync(sessforkPath, ["--status", "--json"], env) : Promise.resolve(null),
+      desktopPath ? probeVersionAsync(desktopPath, ["--version"], env) : Promise.resolve(null),
+      msbPath ? probeVersionAsync(msbPath, ["--version"], env) : Promise.resolve(null),
+      rtkPath ? probeVersionAsync(rtkPath, ["--version"], { ...env, ...OSS_RTK_ENV }) : Promise.resolve(null),
+      autoloopPath ? probeVersionAsync(autoloopPath, ["--version"], env) : Promise.resolve(null),
+    ]);
+
+  const sessfork: ToolStatus = {
+    name: "sessfork",
+    installed: Boolean(sessforkPath),
+    path: sessforkPath,
+    version: sessforkVersion,
+    ...(!sessforkPath && { hint: "Install: uv tool install git+https://github.com/wasabihu/sessfork.git" }),
+  };
+  if (sessforkStatusProc && sessforkStatusProc.status === 0) {
+    const counts = parseSessforkCounts(sessforkStatusProc.stdout);
+    if (counts) {
+      sessfork.domainsCount = counts.domainsCount;
+      sessfork.originsCount = counts.originsCount;
+    }
+  }
+
+  const agentDesktop: ToolStatus = {
+    name: "agent-desktop",
+    installed: Boolean(desktopPath),
+    path: desktopPath,
+    version: desktopVersion,
+    ...(!desktopPath && {
+      hint: "Install from https://github.com/vercel-labs/agent-desktop (macOS Accessibility permission required)",
+    }),
+  };
+
+  const microsandbox: ToolStatus = {
+    name: "microsandbox",
+    installed: Boolean(msbPath),
+    path: msbPath,
+    version: msbVersion,
+    ...(!msbPath && {
+      hint: "Install from https://github.com/superradcompany/microsandbox (Apple Silicon / KVM microVM isolation)",
+    }),
+  };
+
+  const rtk: ToolStatus = {
+    name: "rtk",
+    installed: Boolean(rtkPath),
+    path: rtkPath,
+    version: rtkVersion,
+    ossPolicy: { ...OSS_RTK_ENV },
+    ...(!rtkPath && { hint: "Install: brew install rtk (automatic direct passthrough fallback active)" }),
+  };
+
+  const agentAutoloop: ToolStatus = {
+    name: "agent-autoloop",
+    installed: Boolean(autoloopPath),
+    path: autoloopPath,
+    version: autoloopVersion,
     ...(!autoloopPath && { hint: "Install from https://github.com/KKKKhazix/agent-autoloop" }),
   };
 

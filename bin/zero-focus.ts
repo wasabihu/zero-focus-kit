@@ -3,7 +3,7 @@
 // Subcommands: doctor, classify, preflight, run-turn, exec, --version, --help.
 import { readFileSync } from "node:fs";
 import { runZeroFocusTurn } from "../src/bridge.ts";
-import { formatDoctorReport, runDoctor } from "../src/doctor.ts";
+import { formatDoctorReport, runDoctorAsync } from "../src/doctor.ts";
 import { runInMicrosandbox } from "../src/microsandbox.ts";
 import { classifyDesktopAction } from "../src/policy.ts";
 import { runWithRtk } from "../src/rtk.ts";
@@ -40,10 +40,10 @@ function readStdin(): string {
   return readFileSync(0, "utf8");
 }
 
-function cmdDoctor(args: string[]): number {
+async function cmdDoctor(args: string[]): Promise<number> {
   const json = args.includes("--json");
   const strict = args.includes("--strict");
-  const report = runDoctor(process.env);
+  const report = await runDoctorAsync(process.env);
   if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
@@ -169,7 +169,7 @@ function cmdExec(args: string[]): number {
   return res.exitCode;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const [sub, ...rest] = process.argv.slice(2);
   if (!sub || sub === "--help" || sub === "-h") {
     printHelp();
@@ -182,7 +182,7 @@ function main(): void {
 
   try {
     let code = 0;
-    if (sub === "doctor") code = cmdDoctor(rest);
+    if (sub === "doctor") code = await cmdDoctor(rest);
     else if (sub === "classify") code = cmdClassify();
     else if (sub === "preflight") code = cmdPreflight(rest);
     else if (sub === "run-turn") code = cmdRunTurn(rest);
@@ -199,4 +199,4 @@ function main(): void {
   }
 }
 
-main();
+void main();

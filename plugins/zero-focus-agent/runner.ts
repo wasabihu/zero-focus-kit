@@ -11,6 +11,8 @@ type RunnerArgs = {
   access: AccessMode;
   contextFile: string;
   planFile?: string;
+  desktopBin?: string;
+  sessforkBin?: string;
 };
 
 function parseArgs(argv: string[]): RunnerArgs {
@@ -19,6 +21,8 @@ function parseArgs(argv: string[]): RunnerArgs {
   let access: AccessMode = "edit";
   let contextFile = process.env.AGENT_AUTOLOOP_CONTEXT ?? "";
   let planFile: string | undefined;
+  let desktopBin: string | undefined;
+  let sessforkBin: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -38,12 +42,18 @@ function parseArgs(argv: string[]): RunnerArgs {
     } else if (flag === "--plan" && next) {
       planFile = next;
       i++;
+    } else if (flag === "--desktop-bin" && next) {
+      desktopBin = next;
+      i++;
+    } else if (flag === "--sessfork-bin" && next) {
+      sessforkBin = next;
+      i++;
     } else if ((flag === "--folder" || flag === "--resume" || flag === "--prompt") && next) {
       i++;
     }
   }
 
-  return { session, cwd, access, contextFile, planFile };
+  return { session, cwd, access, contextFile, planFile, desktopBin, sessforkBin };
 }
 
 function emptyContext(): AutoloopContext {
@@ -94,6 +104,10 @@ function main(): void {
       cwd: args.cwd,
       context,
       env: process.env,
+      binaries: {
+        ...(args.desktopBin && { desktop: args.desktopBin }),
+        ...(args.sessforkBin && { sessfork: args.sessforkBin }),
+      },
     });
 
     emit({
