@@ -12,6 +12,8 @@
     "types": ["node"]
   },
   "include": [
+    "agent.ts",
+    "source.ts",
     "bin",
     "src",
     "plugins",

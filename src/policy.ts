@@ -28,7 +28,31 @@ const DESTRUCTIVE_RE =
 const EXTERNAL_COMMIT_RE =
   /\b(submit|send|publish|post|broadcast|deploy|release|merge|approve|confirm|authorize|grant|sign|commit)\b|提交|发送|发布|群发|部署|上线|合并|批准|确认|授权|签发/i;
 
-const SUBMIT_KEYS = new Set(["enter", "return", "cmd+enter", "ctrl+enter", "meta+enter", "cmd+return", "ctrl+return"]);
+// Matches valid key names / combos (e.g. "tab", "return", "cmd+enter") while rejecting leading `-` CLI flags.
+export const KEY_COMBO_RE = /^[A-Za-z0-9][A-Za-z0-9+_-]{0,63}$/;
+
+const BUTTON_ACTIVATION_KEYS = new Set([
+  "enter",
+  "return",
+  "space",
+  "kp_enter",
+  "numpad_enter",
+  "cmd+enter",
+  "ctrl+enter",
+  "meta+enter",
+  "cmd+return",
+  "ctrl+return",
+  "meta+return",
+]);
+
+const GLOBAL_COMMIT_COMBOS = new Set([
+  "cmd+enter",
+  "ctrl+enter",
+  "meta+enter",
+  "cmd+return",
+  "ctrl+return",
+  "meta+return",
+]);
 
 export type ParsedElementRef = {
   snapshotId: string;
@@ -166,8 +190,26 @@ export function classifyDesktopAction(
     };
   }
 
+  if (action.kind === "press") {
+    const trimmedKey = typeof action.key === "string" ? action.key.trim() : "";
+    if (!KEY_COMBO_RE.test(trimmedKey)) {
+      return {
+        decision: "deny",
+        code: "INVALID_ARGS",
+        category: "stale_ref",
+        element,
+        reason: "Desktop press action requires a valid non-empty key combo (e.g. 'tab', 'return').",
+      };
+    }
+  }
+
   const isMutating =
-    action.kind === "click" || action.kind === "type" || action.kind === "set-value" || action.kind === "press";
+    action.kind === "click" ||
+    action.kind === "type" ||
+    action.kind === "set-value" ||
+    action.kind === "press" ||
+    action.kind === "focus" ||
+    action.kind === "scroll";
 
   if (options.access === "read" && isMutating) {
     return {
@@ -188,12 +230,14 @@ export function classifyDesktopAction(
     };
   }
 
+  const normalizedKey = action.kind === "press" && typeof action.key === "string" ? action.key.trim().toLowerCase() : "";
   const isActivating =
-    action.kind === "click" ||
-    (action.kind === "press" && typeof action.key === "string" && SUBMIT_KEYS.has(action.key.trim().toLowerCase()));
+    action.kind === "click" || (action.kind === "press" && BUTTON_ACTIVATION_KEYS.has(normalizedKey));
 
   if (isActivating) {
-    const riskCategory = matchHighRiskCategory(element.label);
+    const riskCategory =
+      matchHighRiskCategory(element.label) ??
+      (GLOBAL_COMMIT_COMBOS.has(normalizedKey) ? "external_commit" : null);
     if (riskCategory) {
       const fp = fingerprintOf(snapshot.app ?? "", element);
       const isApproved = (options.approvedFingerprints ?? []).some((candidate) => fingerprintsEqual(candidate, fp));

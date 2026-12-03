@@ -105,3 +105,34 @@ test("src/sessfork.ts source never calls filesystem read APIs on state.json or k
   assert.ok(!/\breadFile(?:Sync)?\b/.test(source), "sessfork.ts must not read files directly");
   assert.ok(!/\bopen(?:Sync)?\b/.test(source), "sessfork.ts must not open files directly");
 });
+
+test("preflight aggregates active cookies across leading-dot and host entries so active:0 does not shadow active>0", () => {
+  const binDir = join(scratch, "bin-agg");
+  const fakeSessfork = writeNodeCli(
+    binDir,
+    "sessfork",
+    `
+    console.log(JSON.stringify({
+      exists: true,
+      domains: {
+        ".github.com": { active: 3, expired: 0 },
+        "github.com": { active: 5, expired: 0 },
+        ".foo.com": { active: 0, expired: 2 },
+        "foo.com": { active: 4, expired: 0 }
+      },
+      origins: {}
+    }));
+    `,
+  );
+
+  const res = checkSessforkPreflight(["github.com", "foo.com"], {
+    sessforkBinary: fakeSessfork,
+    env: cleanEnv(),
+  });
+  assert.equal(res.ready, true);
+  assert.deepEqual(res.missingDomains, []);
+  const gh = res.checkedDomains.find((d) => d.domain === "github.com");
+  const foo = res.checkedDomains.find((d) => d.domain === "foo.com");
+  assert.equal(gh?.activeCookies, 8);
+  assert.equal(foo?.activeCookies, 4);
+});

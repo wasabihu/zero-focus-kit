@@ -2,7 +2,12 @@
 // Composes sessfork preflight + microsandbox/rtk execution + agent-desktop STALE_REF/policy guard + agent-autoloop receipts.
 // Trust boundary: ONLY the trusted WorkflowPlan + rule `access` + hub `context.answers` govern execution.
 // External `context.events` text (summary/detail) is strictly untrusted data and NEVER alters commands, cwd, access, or approvals.
-import { executeDesktopAction, takeDesktopSnapshot, type ExecuteDesktopResult } from "./desktop.ts";
+import {
+  executeDesktopAction,
+  resolveTargetElement,
+  takeDesktopSnapshot,
+  type ExecuteDesktopResult,
+} from "./desktop.ts";
 import { runInMicrosandbox, type MicrosandboxResult } from "./microsandbox.ts";
 import { extractTrustedApprovals } from "./policy.ts";
 import { formatReceiptMessage, sanitizeUntrustedText } from "./receipt.ts";
@@ -10,12 +15,11 @@ import { runWithRtk, type RtkExecResult } from "./rtk.ts";
 import { checkSessforkPreflight, type SessforkPreflightResult } from "./sessfork.ts";
 import type {
   AccessMode,
-  AccessibilityElement,
   AccessibilitySnapshot,
   AutoloopContext,
   AutoloopReceipt,
   ContextAnswer,
-  DesktopStepSpec,
+  PolicyDecision,
   WorkflowPlan,
 } from "./types.ts";
 
@@ -77,50 +81,43 @@ function parseAnswerDecisions(answers: ContextAnswer[]): ParsedDecisionMeta[] {
   return out;
 }
 
-function resolveStepElement(
-  step: DesktopStepSpec,
-  snapshot: AccessibilitySnapshot,
-): { ref: string; element?: AccessibilityElement } {
-  if (step.ref) {
-    return { ref: step.ref, element: snapshot.elements.find((e) => e.ref === step.ref) };
-  }
-  if (step.targetLabel) {
-    const found = snapshot.elements.find(
-      (el) =>
-        el.label.trim() === step.targetLabel!.trim() &&
-        (!step.targetRole || el.role.trim().toLowerCase() === step.targetRole.trim().toLowerCase()),
-    );
-    if (found) return { ref: found.ref, element: found };
-  }
-  // Missing ref triggers STALE_REF inside classifyDesktopAction rather than guessing another element.
-  return { ref: `@${snapshot.snapshotId}:missing_${step.id}` };
-}
-
 export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcome {
   const env = input.env ?? process.env;
   const commandResults: ZeroFocusTurnOutcome["commandResults"] = [];
   const desktopResults: ZeroFocusTurnOutcome["desktopResults"] = [];
 
-  // Check if human explicitly rejected a previous ask card in `context.answers`.
+  // Check if human explicitly rejected the latest ask card in `context.answers`.
   const decisions = parseAnswerDecisions(input.context.answers ?? []);
-  const rejectedAuth = decisions.find((d) => d.kind === "sessfork-auth" && d.choice !== null && d.choice !== 0);
-  if (rejectedAuth) {
-    const message = formatReceiptMessage("已按你的决定跳过任务（未同步浏览器登录态）");
-    return { status: "cancelled_by_human", message, commandResults, desktopResults };
-  }
-  const rejectedDesktop = decisions.find(
-    (d) => d.kind === "zero-focus-approval" && d.choice !== null && d.choice !== 0,
-  );
-  if (rejectedDesktop) {
-    const label = sanitizeUntrustedText(rejectedDesktop.label ?? rejectedDesktop.stepId ?? "高风险操作", 80);
+  const latestDecision = decisions.at(-1);
+  if (latestDecision && latestDecision.choice !== null && latestDecision.choice !== 0) {
+    if (latestDecision.kind === "sessfork-auth") {
+      const message = formatReceiptMessage("已按你的决定跳过任务（未同步浏览器登录态）");
+      return { status: "cancelled_by_human", message, commandResults, desktopResults };
+    }
+    const label = sanitizeUntrustedText(latestDecision.label ?? latestDecision.stepId ?? "高风险操作", 80);
     const message = formatReceiptMessage(`已按你的决定取消高风险桌面操作（${label}）`);
     return { status: "cancelled_by_human", message, commandResults, desktopResults };
   }
 
   // Extract human-approved fingerprints STRICTLY from hub-delivered `context.answers` (never `context.events`).
   const trustedApprovals = extractTrustedApprovals(input.context.answers ?? []);
-  const approvedFingerprints = trustedApprovals.map((item) => item.fingerprint);
   const resumeStepId = trustedApprovals.at(-1)?.stepId ?? null;
+
+  if (resumeStepId !== null) {
+    const hasResumeStep = Array.isArray(input.plan.desktopSteps)
+      ? input.plan.desktopSteps.some((s) => s.id === resumeStepId)
+      : false;
+    if (!hasResumeStep) {
+      return {
+        status: "failed",
+        message: formatReceiptMessage(
+          `没跑成：计划已变更，找不到待恢复桌面步骤 ${sanitizeUntrustedText(resumeStepId, 80)}`,
+        ),
+        commandResults,
+        desktopResults,
+      };
+    }
+  }
 
   // Stage 1: sessfork domain-scoped preflight (zero raw cookie/token reads)
   let preflight: SessforkPreflightResult | undefined;
@@ -230,11 +227,46 @@ export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcom
 
     for (let i = startIndex; i < input.plan.desktopSteps.length; i++) {
       const step = input.plan.desktopSteps[i];
-      const { ref } = resolveStepElement(step, snapshot);
+      const resolved = resolveTargetElement(step, snapshot);
+      if (resolved.status === "ambiguous") {
+        const msg = `AMBIGUOUS_TARGET: ${resolved.count} elements matched label "${resolved.label}"${resolved.role ? ` (role=${resolved.role})` : ""}`;
+        const decision: PolicyDecision = {
+          decision: "deny",
+          code: "STALE_REF",
+          category: "stale_ref",
+          reason: msg,
+        };
+        desktopResults.push({
+          id: step.id,
+          result: {
+            status: "stale_ref",
+            errorCode: "AMBIGUOUS_TARGET",
+            decision,
+            retryAllowed: false,
+            exitCode: 2,
+            stdout: "",
+            stderr: msg,
+          },
+        });
+        return {
+          status: "stale_ref",
+          message: formatReceiptMessage(
+            `没跑成：桌面存在 ${resolved.count} 个同名控件「${sanitizeUntrustedText(resolved.label, 60)}」（AMBIGUOUS_TARGET），已停止盲点`,
+          ),
+          preflight,
+          commandResults,
+          desktopResults,
+        };
+      }
+
+      const stepApprovedFingerprints = trustedApprovals
+        .filter((item) => item.stepId === step.id)
+        .map((item) => item.fingerprint);
+
       const result = executeDesktopAction(
         {
           kind: step.kind,
-          ref,
+          ref: resolved.ref,
           text: step.text,
           key: step.key,
           direction: step.direction,
@@ -243,7 +275,7 @@ export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcom
         snapshot,
         {
           access: input.access,
-          approvedFingerprints,
+          approvedFingerprints: stepApprovedFingerprints,
           stepId: step.id,
           desktopBinary: input.binaries?.desktop,
           env,

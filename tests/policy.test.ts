@@ -153,3 +153,47 @@ test("trusted approval fingerprint unlocks ONLY the exact approved element, neve
   assert.equal(unapprovedDelete.decision, "require_card_approval");
   assert.equal(unapprovedDelete.code, "HIGH_RISK_ACTION");
 });
+
+test("press requires explicit safe key, catches space activation on high-risk buttons and global commit shortcuts on text fields, and read-only blocks focus/scroll", () => {
+  // Missing/empty/flag-like key on press must be denied with INVALID_ARGS (cannot default to "return" or inject flags)
+  for (const badKey of [undefined, "", "   ", "--headed", "-r"]) {
+    const res = classifyDesktopAction(
+      { kind: "press", ref: "@s26u7pv9qta5g4:e5", ...(badKey !== undefined && { key: badKey }) },
+      snapshot,
+      { access: "edit" },
+    );
+    assert.equal(res.decision, "deny");
+    assert.equal(res.code, "INVALID_ARGS");
+  }
+
+  // Space activates buttons just like Return/Enter -> must escalate to card approval on Payment/Delete buttons
+  for (const key of ["space", "kp_enter", "numpad_enter"]) {
+    const paySpace = classifyDesktopAction({ kind: "press", ref: "@s26u7pv9qta5g4:e5", key }, snapshot, {
+      access: "edit",
+    });
+    assert.equal(paySpace.decision, "require_card_approval");
+    assert.equal(paySpace.category, "payment");
+  }
+
+  // Global commit shortcuts (cmd+enter / ctrl+enter) on a regular textfield must still require approval
+  const cmdEnterNote = classifyDesktopAction(
+    { kind: "press", ref: "@s26u7pv9qta5g4:e1", key: "cmd+enter" },
+    snapshot,
+    { access: "edit" },
+  );
+  assert.equal(cmdEnterNote.decision, "require_card_approval");
+  assert.equal(cmdEnterNote.category, "external_commit");
+
+  // Non-activating navigation key (tab) on regular textfield remains allowed
+  const tabNote = classifyDesktopAction({ kind: "press", ref: "@s26u7pv9qta5g4:e1", key: "tab" }, snapshot, {
+    access: "edit",
+  });
+  assert.equal(tabNote.decision, "allow");
+
+  // Read-only access must deny focus and scroll
+  for (const kind of ["focus", "scroll"] as const) {
+    const readBlocked = classifyDesktopAction({ kind, ref: "@s26u7pv9qta5g4:e8" }, snapshot, { access: "read" });
+    assert.equal(readBlocked.decision, "deny");
+    assert.equal(readBlocked.code, "ACCESS_READ_ONLY");
+  }
+});

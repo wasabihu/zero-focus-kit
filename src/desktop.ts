@@ -2,9 +2,22 @@
 // Enforces Observe -> Classify -> Act: hard-stops on STALE_REF, never passes typed text via CLI argv (--stdin),
 // and escalates destructive/payment/external-commit buttons into agent-autoloop `ask` approval cards.
 import { spawnSync } from "node:child_process";
-import { classifyDesktopAction } from "./policy.ts";
+import { classifyDesktopAction, KEY_COMBO_RE } from "./policy.ts";
 import { fitCodePoints, sanitizeUntrustedText } from "./receipt.ts";
 import { findExecutableOnPath, isExecutable } from "./rtk.ts";
+
+const DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
+const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right"]);
+
+function isSafeOptionValue(value: string): boolean {
+  return !value.includes("\u0000") && !value.trim().startsWith("-");
+}
+
+function assertSafeOptionValue(value: string | undefined, name: string): void {
+  if (value !== undefined && !isSafeOptionValue(value)) {
+    throw new Error(`INVALID_ARGS: ${name} must not start with '-' or contain NUL`);
+  }
+}
 import type {
   AccessMode,
   AccessibilityElement,
@@ -182,6 +195,11 @@ function resolveDesktopBinary(explicit?: string, pathEnv?: string): string {
 }
 
 export function takeDesktopSnapshot(options: SnapshotOptions = {}): AccessibilitySnapshot {
+  assertSafeOptionValue(options.session, "session");
+  assertSafeOptionValue(options.app, "app");
+  assertSafeOptionValue(options.windowId, "windowId");
+  assertSafeOptionValue(options.surface, "surface");
+
   const env = options.env ?? process.env;
   const binary = resolveDesktopBinary(options.desktopBinary, env.PATH);
   // agent-desktop always outputs a JSON envelope by default; passing --json is rejected as INVALID_ARGS.
@@ -198,6 +216,7 @@ export function takeDesktopSnapshot(options: SnapshotOptions = {}): Accessibilit
     env,
     encoding: "utf8",
     timeout: options.timeoutMs ?? 20_000,
+    maxBuffer: DEFAULT_MAX_BUFFER,
     shell: false,
   });
   if (proc.status !== 0) {
@@ -331,6 +350,7 @@ function invokeDesktopOnce(
     input: stdinInput,
     encoding: "utf8",
     timeout: timeoutMs,
+    maxBuffer: DEFAULT_MAX_BUFFER,
     shell: false,
   });
 
@@ -413,9 +433,34 @@ export function executeDesktopAction(
     };
   }
 
+  const invalidOptionResult = (reason: string): ExecuteDesktopResult => ({
+    status: "stale_ref",
+    errorCode: "INVALID_ARGS",
+    decision,
+    retryAllowed: false,
+    exitCode: 2,
+    stdout: "",
+    stderr: reason,
+  });
+
+  if (options.session !== undefined && !isSafeOptionValue(options.session)) {
+    return invalidOptionResult("session must not start with '-' or contain NUL");
+  }
+  if (snapshot.windowId !== undefined && !isSafeOptionValue(snapshot.windowId)) {
+    return invalidOptionResult("windowId must not start with '-' or contain NUL");
+  }
+  if (snapshot.app !== undefined && !isSafeOptionValue(snapshot.app)) {
+    return invalidOptionResult("app must not start with '-' or contain NUL");
+  }
+
   const sessionPrefix = options.session ? ["--session", options.session] : [];
 
   if (action.kind === "press") {
+    const trimmedKey = typeof action.key === "string" ? action.key.trim() : "";
+    if (!KEY_COMBO_RE.test(trimmedKey)) {
+      return invalidOptionResult("Desktop press action requires a valid key combo without leading '-'");
+    }
+
     // agent-desktop v1.3+ `press` accepts `--window-id` or `--app` + `<COMBO>`, never `<REF>`.
     // Focus the verified ref first, then send a scoped headless key combo to that window/app.
     const scopeArgs = snapshot.windowId
@@ -424,15 +469,7 @@ export function executeDesktopAction(
         ? ["--app", snapshot.app]
         : null;
     if (!scopeArgs) {
-      return {
-        status: "stale_ref",
-        errorCode: "INVALID_ARGS",
-        decision,
-        retryAllowed: false,
-        exitCode: 2,
-        stdout: "",
-        stderr: "Headless press requires snapshot.windowId or snapshot.app for scoped delivery",
-      };
+      return invalidOptionResult("Headless press requires snapshot.windowId or snapshot.app for scoped delivery");
     }
 
     const focusResult = invokeDesktopOnce(binary, [...sessionPrefix, "focus", action.ref!], decision, env, timeoutMs);
@@ -440,7 +477,7 @@ export function executeDesktopAction(
       return focusResult;
     }
 
-    const combo = (action.key ?? "return").trim().toLowerCase() || "return";
+    const combo = trimmedKey.toLowerCase();
     return invokeDesktopOnce(binary, [...sessionPrefix, "press", ...scopeArgs, combo], decision, env, timeoutMs);
   }
 
@@ -471,6 +508,12 @@ export function executeDesktopAction(
       argv = [...sessionPrefix, "focus", action.ref!];
       break;
     case "scroll":
+      if (action.direction !== undefined && !SCROLL_DIRECTIONS.has(action.direction)) {
+        return invalidOptionResult(`Invalid scroll direction: ${String(action.direction)}`);
+      }
+      if (action.amount !== undefined && (!Number.isInteger(action.amount) || action.amount <= 0)) {
+        return invalidOptionResult(`Invalid scroll amount: ${String(action.amount)}`);
+      }
       argv = [...sessionPrefix, "scroll", action.ref!];
       if (action.direction) argv.push("--direction", action.direction);
       if (action.amount !== undefined) argv.push("--amount", String(action.amount));
@@ -509,17 +552,42 @@ export type ExecuteDesktopBatchResult = {
   steps: ExecuteDesktopBatchStepRecord[];
 };
 
-function resolveBatchStepRef(step: DesktopStepSpec, snapshot: AccessibilitySnapshot): string {
-  if (step.ref) return step.ref;
+export type ResolvedTargetElement =
+  | { status: "resolved"; ref: string; element?: AccessibilityElement }
+  | { status: "missing"; ref: string }
+  | { status: "ambiguous"; count: number; label: string; role?: string };
+
+export function resolveTargetElement(
+  step: Pick<DesktopStepSpec, "id" | "ref" | "targetLabel" | "targetRole">,
+  snapshot: AccessibilitySnapshot,
+): ResolvedTargetElement {
+  if (step.ref) {
+    return {
+      status: "resolved",
+      ref: step.ref,
+      element: snapshot.elements.find((e) => e.ref === step.ref),
+    };
+  }
   if (step.targetLabel) {
     const wantedLabel = step.targetLabel.trim();
     const wantedRole = step.targetRole?.trim().toLowerCase();
-    const found = snapshot.elements.find(
+    const matches = snapshot.elements.filter(
       (el) => el.label.trim() === wantedLabel && (!wantedRole || el.role.trim().toLowerCase() === wantedRole),
     );
-    if (found) return found.ref;
+    if (matches.length === 1) {
+      return { status: "resolved", ref: matches[0].ref, element: matches[0] };
+    }
+    if (matches.length > 1) {
+      return {
+        status: "ambiguous",
+        count: matches.length,
+        label: wantedLabel,
+        ...(step.targetRole && { role: step.targetRole.trim() }),
+      };
+    }
   }
-  return `@${snapshot.snapshotId}:missing_${step.id}`;
+  // Missing ref triggers STALE_REF inside classifyDesktopAction rather than guessing another element.
+  return { status: "missing", ref: `@${snapshot.snapshotId}:missing_${step.id}` };
 }
 
 /**
@@ -569,11 +637,45 @@ export function executeDesktopBatch(
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
-    const ref = resolveBatchStepRef(step, snapshot);
+    const resolved = resolveTargetElement(step, snapshot);
+    if (resolved.status === "ambiguous") {
+      const msg = `AMBIGUOUS_TARGET: ${resolved.count} elements matched label "${resolved.label}"${resolved.role ? ` (role=${resolved.role})` : ""}`;
+      const decision: PolicyDecision = {
+        decision: "deny",
+        code: "STALE_REF",
+        category: "stale_ref",
+        reason: msg,
+      };
+      records.push({
+        id: step.id,
+        snapshotId: snapshot.snapshotId,
+        result: {
+          status: "stale_ref",
+          errorCode: "AMBIGUOUS_TARGET",
+          decision,
+          retryAllowed: false,
+          exitCode: 2,
+          stdout: "",
+          stderr: msg,
+        },
+      });
+      return {
+        status: "stale_ref",
+        snapshotCount,
+        initialSnapshotId,
+        finalSnapshotId: snapshot.snapshotId,
+        completedStepIds,
+        stoppedAtStepId: step.id,
+        retryAllowed: false,
+        error: msg,
+        steps: records,
+      };
+    }
+
     const result = executeDesktopAction(
       {
         kind: step.kind,
-        ref,
+        ref: resolved.ref,
         text: step.text,
         key: step.key,
         direction: step.direction,

@@ -716,3 +716,110 @@ test(
     }
   },
 );
+
+test("approvals are strictly scoped by stepId and missing resumeStepId fails closed without replaying step 0", () => {
+  const binDir = join(scratch, "bin-scoped-approval");
+  const clickLog = join(scratch, "scoped-clicks.log");
+  const fakeDesktop = writeNodeCli(
+    binDir,
+    "agent-desktop",
+    `
+    const fs = require("node:fs");
+    if (process.argv[2] === "snapshot") {
+      console.log(JSON.stringify({
+        snapshotId: "snap_scoped",
+        app: "BillingApp",
+        elements: [
+          { ref: "@snap_scoped:e1", role: "AXTextField", label: "Memo", enabled: true },
+          { ref: "@snap_scoped:e2", role: "AXButton", label: "Confirm", enabled: true }
+        ]
+      }));
+      process.exit(0);
+    }
+    fs.appendFileSync(${JSON.stringify(clickLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+    console.log(JSON.stringify({ ok: true }));
+    `,
+  );
+
+  // Plan has two steps referencing the same "Confirm" label (`confirm-1` and `confirm-2`).
+  // Approving `confirm-1` MUST execute `confirm-1` and then pause with a new ask card for `confirm-2`.
+  const approveStep1About = JSON.stringify({
+    kind: "zero-focus-approval",
+    stepId: "confirm-1",
+    category: "external_commit",
+    fingerprint: { app: "BillingApp", role: "AXButton", label: "Confirm" },
+  });
+
+  const turn2 = runZeroFocusTurn({
+    plan: {
+      name: "two-confirms",
+      desktopApp: "BillingApp",
+      desktopSteps: [
+        { id: "fill-memo", kind: "type", targetLabel: "Memo", text: "Should not re-type" },
+        { id: "confirm-1", kind: "click", targetLabel: "Confirm" },
+        { id: "confirm-2", kind: "click", targetLabel: "Confirm" },
+      ],
+    },
+    access: "edit",
+    cwd: scratch,
+    binaries: { desktop: fakeDesktop },
+    context: {
+      events: [],
+      answers: [
+        {
+          card: 1,
+          title: "确认操作",
+          options: ["批准执行", "取消操作"],
+          choice: 0,
+          chosen: "批准执行",
+          about: approveStep1About,
+        },
+      ],
+      timers: [],
+      waiting: [],
+      open: [],
+      decided: [],
+    },
+  });
+
+  assert.equal(turn2.status, "approval_required");
+  assert.equal(turn2.desktopResults.length, 2);
+  assert.equal(turn2.desktopResults[0].id, "confirm-1");
+  assert.equal(turn2.desktopResults[0].result.status, "executed");
+  assert.equal(turn2.desktopResults[1].id, "confirm-2");
+  assert.equal(turn2.desktopResults[1].result.status, "approval_required");
+
+  // Missing resumeStepId (plan mutated before Turn 2) MUST fail closed instead of replaying from step 0
+  const mutatedPlanRes = runZeroFocusTurn({
+    plan: {
+      name: "mutated-plan",
+      desktopApp: "BillingApp",
+      desktopSteps: [{ id: "fill-memo", kind: "type", targetLabel: "Memo", text: "Should not run" }],
+    },
+    access: "edit",
+    cwd: scratch,
+    binaries: { desktop: fakeDesktop },
+    context: {
+      events: [],
+      answers: [
+        {
+          card: 1,
+          title: "确认操作",
+          options: ["批准执行", "取消操作"],
+          choice: 0,
+          chosen: "批准执行",
+          about: approveStep1About,
+        },
+      ],
+      timers: [],
+      waiting: [],
+      open: [],
+      decided: [],
+    },
+  });
+  assert.equal(mutatedPlanRes.status, "failed");
+  assert.equal(mutatedPlanRes.desktopResults.length, 0);
+
+  const clicks = readFileSync(clickLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(clicks, [["click", "@snap_scoped:e2"]]);
+});

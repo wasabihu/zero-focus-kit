@@ -12,6 +12,7 @@
   },
   "exports": {
     ".": "./src/bridge.ts",
+    "./types": "./src/types.ts",
     "./policy": "./src/policy.ts",
     "./rtk": "./src/rtk.ts",
     "./microsandbox": "./src/microsandbox.ts",
@@ -22,6 +23,17 @@
     "./plugins/zero-focus-agent": "./plugins/zero-focus-agent/agent.ts",
     "./plugins/zero-focus-source": "./plugins/zero-focus-source/source.ts"
   },
+  "files": [
+    "agent.ts",
+    "source.ts",
+    "bin/",
+    "src/",
+    "plugins/",
+    "python/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
     "doctor": "node --disable-warning=ExperimentalWarning bin/zero-focus.ts doctor",

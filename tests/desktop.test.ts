@@ -525,3 +525,83 @@ test("executeDesktopBatch runs multi-step form fills in one snapshot, supports r
     { cmd: "set-value", ref: "@s_batch_4:e1", stdin: "Ready" },
   ]);
 });
+
+test("rejects CLI flag injection in app/session/scroll options and hard-stops on AMBIGUOUS_TARGET duplicate labels", () => {
+  const binDir = join(scratch, "bin-flag-ambiguous");
+  const auditLog = join(scratch, "flag-ambiguous.log");
+  const fakeDesktop = writeNodeCli(
+    binDir,
+    "agent-desktop",
+    `
+    const fs = require("node:fs");
+    fs.appendFileSync(${JSON.stringify(auditLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+    process.stdout.write(JSON.stringify({ ok: true }));
+    `,
+  );
+
+  // 1. Flag injection via takeDesktopSnapshot options must throw before spawning CLI
+  assert.throws(
+    () => takeDesktopSnapshot({ app: "--headed", desktopBinary: fakeDesktop, env: cleanEnv() }),
+    /INVALID_ARGS/,
+  );
+  assert.throws(
+    () => takeDesktopSnapshot({ session: "-bad", desktopBinary: fakeDesktop, env: cleanEnv() }),
+    /INVALID_ARGS/,
+  );
+
+  // 2. Negative scroll amount or leading '-' windowId in executeDesktopAction must fail with INVALID_ARGS without spawning
+  const snapBadWin = {
+    snapshotId: "s_flag_1",
+    app: "--headed",
+    windowId: "w-1",
+    elements: [{ ref: "@s_flag_1:e1", role: "button", label: "Next", enabled: true }],
+  };
+  const badAppAction = executeDesktopAction(
+    { kind: "click", ref: "@s_flag_1:e1" },
+    snapBadWin,
+    { access: "edit", desktopBinary: fakeDesktop, env: cleanEnv() },
+  );
+  assert.equal(badAppAction.status, "stale_ref");
+  assert.equal(badAppAction.errorCode, "INVALID_ARGS");
+
+  const snapGood = {
+    snapshotId: "s_amb_1",
+    app: "ListApp",
+    elements: [
+      { ref: "@s_amb_1:e1", role: "button", label: "Edit", enabled: true },
+      { ref: "@s_amb_1:e2", role: "menuitem", label: "Edit", enabled: true },
+    ],
+  };
+  const negScroll = executeDesktopAction(
+    { kind: "scroll", ref: "@s_amb_1:e1", direction: "down", amount: -5 },
+    snapGood,
+    { access: "edit", desktopBinary: fakeDesktop, env: cleanEnv() },
+  );
+  assert.equal(negScroll.status, "stale_ref");
+  assert.equal(negScroll.errorCode, "INVALID_ARGS");
+
+  // 3. Duplicate targetLabel ("Edit") without targetRole MUST hard-stop with AMBIGUOUS_TARGET
+  const ambiguous = executeDesktopBatch(
+    [{ id: "edit-row", kind: "click", targetLabel: "Edit" }],
+    { access: "edit", initialSnapshot: snapGood, desktopBinary: fakeDesktop, env: cleanEnv() },
+  );
+  assert.equal(ambiguous.status, "stale_ref");
+  assert.equal(ambiguous.stoppedAtStepId, "edit-row");
+  assert.match(ambiguous.error ?? "", /AMBIGUOUS_TARGET/);
+  assert.equal(ambiguous.steps[0]?.result.status, "stale_ref");
+  if (ambiguous.steps[0]?.result.status === "stale_ref") {
+    assert.equal(ambiguous.steps[0].result.errorCode, "AMBIGUOUS_TARGET");
+  }
+
+  // Zero subprocesses ran for all invalid/ambiguous calls above
+  assert.equal(existsSync(auditLog), false);
+
+  // Disambiguating with targetRole resolves uniquely and executes cleanly
+  const disambiguated = executeDesktopBatch(
+    [{ id: "edit-row", kind: "click", targetLabel: "Edit", targetRole: "menuitem" }],
+    { access: "edit", initialSnapshot: snapGood, desktopBinary: fakeDesktop, env: cleanEnv() },
+  );
+  assert.equal(disambiguated.status, "completed");
+  const calls = readFileSync(auditLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(calls, [["click", "@s_amb_1:e2"]]);
+});

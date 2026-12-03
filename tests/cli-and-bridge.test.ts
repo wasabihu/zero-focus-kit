@@ -170,3 +170,85 @@ test("zero-focus run-steps CLI executes safe steps and pauses on approval-requir
   assert.equal(parsed.stoppedAtStepId, "submit");
   assert.ok(parsed.askCard);
 });
+
+test("Python bridge (python/zero_focus_bridge.py) supports run_steps and enforces subprocess timeout", () => {
+  const binDir = join(scratch, "bin-py-steps");
+  writeNodeCli(
+    binDir,
+    "agent-desktop",
+    `
+    if (process.argv[2] === "snapshot") {
+      console.log(JSON.stringify({
+        version: "2.7",
+        ok: true,
+        command: "snapshot",
+        data: {
+          app: "CRM",
+          snapshot_id: "s_py_1",
+          tree: {
+            role: "window",
+            children: [
+              { ref_id: "@s_py_1:e1", role: "textfield", name: "Memo" },
+              { ref_id: "@s_py_1:e2", role: "textfield", name: "OTP Code" },
+              { ref_id: "@s_py_1:e3", role: "button", name: "Submit Order" }
+            ]
+          }
+        }
+      }));
+      process.exit(0);
+    }
+    console.log(JSON.stringify({ version: "2.7", ok: true, command: process.argv[2], data: {} }));
+    `,
+  );
+
+  const slowScript = writeNodeCli(binDir, "slow-cli.mjs", "setTimeout(() => {}, 2000);");
+
+  const pyCheck = spawnSync(
+    "python3",
+    [
+      "-c",
+      `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(join(ROOT, "python"))})
+from zero_focus_bridge import ZeroFocusBridge, ZeroFocusBridgeError
+
+bridge = ZeroFocusBridge(
+  cli_path=${JSON.stringify(CLI)},
+  node_binary=${JSON.stringify(process.execPath)},
+  env=${JSON.stringify(cleanEnv({ PATH: binDir }))},
+)
+approval = bridge.run_steps(
+  app="CRM",
+  steps=[
+    {"id": "memo", "kind": "set-value", "targetLabel": "Memo", "text": "Py batch"},
+    {"id": "submit", "kind": "click", "targetLabel": "Submit Order"},
+  ],
+)
+assert approval["status"] == "approval_required", approval
+
+denied = bridge.run_steps(
+  app="CRM",
+  steps=[{"id": "otp", "kind": "type", "targetLabel": "OTP Code", "text": "123456"}],
+)
+assert denied["status"] == "denied", denied
+
+# Timeout guard raises ZeroFocusBridgeError
+slow_bridge = ZeroFocusBridge(
+  cli_path=${JSON.stringify(slowScript)},
+  node_binary=${JSON.stringify(process.execPath)},
+  timeout=0.05,
+)
+try:
+  slow_bridge._invoke([])
+  raise AssertionError("expected timeout error")
+except ZeroFocusBridgeError as err:
+  assert "timed out" in str(err), str(err)
+
+print(json.dumps({"ok": True}))
+      `,
+    ],
+    { encoding: "utf8", env: cleanEnv() },
+  );
+  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+  assert.deepEqual(JSON.parse(pyCheck.stdout), { ok: true });
+});

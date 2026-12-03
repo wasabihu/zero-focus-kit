@@ -132,6 +132,7 @@ export function runWithRtk(argv: string[], options: RtkOptions = {}): RtkExecRes
     env: invocation.env,
     input: options.input,
     timeout: options.timeoutMs ?? 60_000,
+    maxBuffer: 16 * 1024 * 1024,
     encoding: "utf8",
     shell: false,
   });

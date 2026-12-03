@@ -168,38 +168,47 @@ export function checkSessforkPreflight(
 
   const domainsMap = status.domains ?? {};
   const originsMap = status.origins ?? {};
-  const normalizedCookieDomains = Object.entries(domainsMap).map(([key, stats]) => ({
-    domain: normalizeDomain(key),
-    active: Number(stats?.active ?? 0),
+  const aggregatedDomains = new Map<string, number>();
+  for (const [key, stats] of Object.entries(domainsMap)) {
+    const norm = normalizeDomain(key);
+    if (!norm) continue;
+    const active = Math.max(0, Number(stats?.active ?? 0));
+    aggregatedDomains.set(norm, (aggregatedDomains.get(norm) ?? 0) + (Number.isFinite(active) ? active : 0));
+  }
+  const normalizedCookieDomains = [...aggregatedDomains.entries()].map(([domain, active]) => ({
+    domain,
+    active,
   }));
   const normalizedOrigins = Object.entries(originsMap).map(([origin, count]) => ({
     host: originHost(origin),
-    count: Number(count ?? 0),
+    count: Math.max(0, Number(count ?? 0)),
   }));
 
   const checkedDomains: DomainCheckResult[] = normalized.map((target) => {
-    const exactCookie = normalizedCookieDomains.find((entry) => entry.domain === target && entry.active > 0);
-    const parentCookie = normalizedCookieDomains.find(
-      (entry) => entry.active > 0 && target.endsWith(`.${entry.domain}`),
-    );
+    const exactCookies = normalizedCookieDomains
+      .filter((entry) => entry.domain === target && entry.active > 0)
+      .reduce((sum, entry) => sum + entry.active, 0);
+    const parentCookies = normalizedCookieDomains
+      .filter((entry) => entry.active > 0 && target.endsWith(`.${entry.domain}`))
+      .reduce((sum, entry) => sum + entry.active, 0);
     const lsCount = normalizedOrigins
       .filter((entry) => entry.host === target && entry.count > 0)
       .reduce((sum, entry) => sum + entry.count, 0);
 
-    if (exactCookie) {
+    if (exactCookies > 0) {
       return {
         domain: target,
         ready: true,
-        activeCookies: exactCookie.active,
+        activeCookies: exactCookies,
         localStorageKeys: lsCount,
         matchedBy: "cookie_exact",
       };
     }
-    if (parentCookie) {
+    if (parentCookies > 0) {
       return {
         domain: target,
         ready: true,
-        activeCookies: parentCookie.active,
+        activeCookies: parentCookies,
         localStorageKeys: lsCount,
         matchedBy: "cookie_parent",
       };
