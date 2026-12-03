@@ -313,6 +313,28 @@ export function runZeroFocusTurn(input: ZeroFocusTurnInput): ZeroFocusTurnOutcom
           desktopResults,
         };
       }
+
+      if (step.refreshAfter && i + 1 < input.plan.desktopSteps.length) {
+        try {
+          snapshot = takeDesktopSnapshot({
+            app: input.plan.desktopApp,
+            windowId: input.plan.desktopWindowId,
+            surface: input.plan.desktopSurface,
+            desktopBinary: input.binaries?.desktop,
+            env,
+          });
+        } catch (error) {
+          return {
+            status: "failed",
+            message: formatReceiptMessage(
+              `没跑成：步骤 ${step.id} 后刷新桌面快照失败（${sanitizeUntrustedText((error as Error).message, 160)}）`,
+            ),
+            preflight,
+            commandResults,
+            desktopResults,
+          };
+        }
+      }
     }
   }
 

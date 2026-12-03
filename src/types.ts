@@ -164,6 +164,8 @@ export type DesktopStepSpec = {
   key?: string;
   direction?: ScrollDirection;
   amount?: number;
+  /** Re-capture a fresh accessibility snapshot after this step succeeds (e.g. after switching tabs or opening a panel). */
+  refreshAfter?: boolean;
 };
 
 export type WorkflowPlan = {

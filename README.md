@@ -73,7 +73,26 @@ cat <<'EOF' | node --disable-warning=ExperimentalWarning bin/zero-focus.ts class
 EOF
 ```
 
-### 4. Wrap CLI commands with `rtk` OSS compression or `microsandbox`
+### 4. Run a guarded desktop step batch (`run-steps`)
+
+Pack multi-step form fills into a single snapshot + action batch (supporting per-step `refreshAfter` and optional `verifyFinalSnapshot` readback) without per-field LLM round-trips—while still hard-stopping on `STALE_REF`, credential fields, or high-risk buttons:
+
+```bash
+cat <<'EOF' | node --disable-warning=ExperimentalWarning bin/zero-focus.ts run-steps
+{
+  "app": "CRM",
+  "access": "edit",
+  "interactiveOnly": true,
+  "verifyFinalSnapshot": true,
+  "steps": [
+    { "id": "memo", "kind": "set-value", "targetLabel": "Memo", "text": "Followed up via email" },
+    { "id": "submit", "kind": "click", "targetLabel": "Submit Order" }
+  ]
+}
+EOF
+```
+
+### 5. Wrap CLI commands with `rtk` OSS compression or `microsandbox`
 
 ```bash
 # RTK Apache-2.0 OSS compression (RTK_EDITION=oss, telemetry off, exact exit code)
@@ -111,8 +130,8 @@ Reference `"adapter": "zero-focus-kit"` and `"use": "zero-focus-kit"` in `rules.
 
 All four external CLIs (`sessfork`, `agent-desktop`, `microsandbox`, `rtk`) are optional and follow explicit safety contracts when absent (`microsandbox` fails closed; `sessfork` emits a non-blocking `ask` card; `rtk` falls back to direct execution).
 
-- **Verified live**: macOS (Apple Silicon) + Node 24 + `agent-desktop v1.3.1` read-only accessibility snapshots/reads + `rtk` OSS mode + real isolated `agent-autoloop` hub (`agent-autoloop add` and two-turn approval card flow).
-- **Unit / contract tested**: Windows & cross-platform CLI framing, `STALE_REF` / `SNAPSHOT_NOT_FOUND` hard-stops, UI drift protection, HMAC verification, fail-closed `microsandbox`, and Python bridge round-trips (`npm test` runs cleanly with zero external binaries required).
+- **Verified live**: macOS (Apple Silicon) + Node 24 + `agent-desktop v1.4.0` read-only accessibility snapshots/reads + `rtk` OSS mode + real isolated `agent-autoloop` hub (`agent-autoloop add` and two-turn approval card flow).
+- **Unit / contract tested**: Windows & cross-platform CLI framing, guarded multi-step batches (`executeDesktopBatch` / `run-steps` with `refreshAfter` and `verifyFinalSnapshot`), `STALE_REF` / `SNAPSHOT_NOT_FOUND` hard-stops, UI drift protection, HMAC verification, fail-closed `microsandbox`, and Python bridge round-trips (`npm test` runs cleanly with zero external binaries required).
 
 ---
 

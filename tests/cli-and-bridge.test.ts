@@ -123,3 +123,50 @@ test("dual-channel workflow demo runs end-to-end with mocked CLIs (Turn 1 ask ->
   assert.match(demo.stdout, /Turn 1.*approval_required|待你处理/);
   assert.match(demo.stdout, /Turn 2.*done|已完成/);
 });
+
+test("zero-focus run-steps CLI executes safe steps and pauses on approval-required action from stdin JSON", () => {
+  const binDir = join(scratch, "bin-run-steps");
+  writeNodeCli(
+    binDir,
+    "agent-desktop",
+    `
+    const args = process.argv.slice(2);
+    if (args[0] === "snapshot") {
+      console.log(JSON.stringify({
+        version: "2.7",
+        ok: true,
+        command: "snapshot",
+        data: {
+          app: "CRM",
+          snapshot_id: "s_cli_1",
+          tree: {
+            role: "window",
+            children: [
+              { ref_id: "@s_cli_1:e1", role: "textfield", name: "Memo" },
+              { ref_id: "@s_cli_1:e2", role: "button", name: "Submit Order" }
+            ]
+          }
+        }
+      }));
+      process.exit(0);
+    }
+    console.log(JSON.stringify({ version: "2.7", ok: true, command: args[0], data: {} }));
+    `,
+  );
+
+  const payload = JSON.stringify({
+    app: "CRM",
+    access: "edit",
+    steps: [
+      { id: "memo", kind: "set-value", targetLabel: "Memo", text: "Batch test" },
+      { id: "submit", kind: "click", targetLabel: "Submit Order" },
+    ],
+  });
+  const res = runCli(["run-steps"], cleanEnv({ PATH: binDir }), payload);
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.status, "approval_required");
+  assert.deepEqual(parsed.completedStepIds, ["memo"]);
+  assert.equal(parsed.stoppedAtStepId, "submit");
+  assert.ok(parsed.askCard);
+});

@@ -11,6 +11,7 @@ import type {
   AccessibilitySnapshot,
   AskCard,
   DesktopAction,
+  DesktopStepSpec,
   ElementFingerprint,
   PolicyDecision,
 } from "./types.ts";
@@ -477,4 +478,226 @@ export function executeDesktopAction(
   }
 
   return invokeDesktopOnce(binary, argv, decision, env, timeoutMs, stdinInput);
+}
+
+export type ExecuteDesktopBatchOptions = SnapshotOptions & {
+  access: AccessMode;
+  approvedFingerprints?: ElementFingerprint[];
+  /** Reuse a caller-supplied snapshot instead of capturing one upfront (useful for deterministic dry runs/tests). */
+  initialSnapshot?: AccessibilitySnapshot;
+  /** Capture one final readback snapshot after all steps succeed to verify resulting UI state. */
+  verifyFinalSnapshot?: boolean;
+};
+
+export type ExecuteDesktopBatchStepRecord = {
+  id: string;
+  snapshotId: string;
+  result: ExecuteDesktopResult;
+};
+
+export type ExecuteDesktopBatchResult = {
+  status: "completed" | "approval_required" | "denied" | "stale_ref" | "failed";
+  snapshotCount: number;
+  initialSnapshotId?: string;
+  finalSnapshotId?: string;
+  finalSnapshot?: AccessibilitySnapshot;
+  completedStepIds: string[];
+  stoppedAtStepId?: string;
+  askCard?: AskCard;
+  retryAllowed: false;
+  error?: string;
+  steps: ExecuteDesktopBatchStepRecord[];
+};
+
+function resolveBatchStepRef(step: DesktopStepSpec, snapshot: AccessibilitySnapshot): string {
+  if (step.ref) return step.ref;
+  if (step.targetLabel) {
+    const wantedLabel = step.targetLabel.trim();
+    const wantedRole = step.targetRole?.trim().toLowerCase();
+    const found = snapshot.elements.find(
+      (el) => el.label.trim() === wantedLabel && (!wantedRole || el.role.trim().toLowerCase() === wantedRole),
+    );
+    if (found) return found.ref;
+  }
+  return `@${snapshot.snapshotId}:missing_${step.id}`;
+}
+
+/**
+ * Execute a multi-step desktop action batch under a single Observe -> Classify -> Act security boundary.
+ * Inspired by Cua Driver's `run_steps` batching to eliminate per-field LLM round-trips while preserving
+ * zero-focus-kit's STALE_REF hard-stops, credential denies, `--stdin` typing, and non-blocking approval cards.
+ */
+export function executeDesktopBatch(
+  steps: DesktopStepSpec[],
+  options: ExecuteDesktopBatchOptions,
+): ExecuteDesktopBatchResult {
+  const records: ExecuteDesktopBatchStepRecord[] = [];
+  const completedStepIds: string[] = [];
+  let snapshotCount = 0;
+
+  const captureSnapshot = (): AccessibilitySnapshot => {
+    snapshotCount++;
+    return takeDesktopSnapshot({
+      app: options.app,
+      windowId: options.windowId,
+      surface: options.surface,
+      interactiveOnly: options.interactiveOnly,
+      compact: options.compact,
+      skeleton: options.skeleton,
+      session: options.session,
+      desktopBinary: options.desktopBinary,
+      env: options.env,
+      timeoutMs: options.timeoutMs,
+    });
+  };
+
+  let snapshot: AccessibilitySnapshot;
+  try {
+    snapshot = options.initialSnapshot ?? captureSnapshot();
+  } catch (error) {
+    return {
+      status: "failed",
+      snapshotCount,
+      completedStepIds,
+      retryAllowed: false,
+      error: (error as Error).message,
+      steps: records,
+    };
+  }
+
+  const initialSnapshotId = snapshot.snapshotId;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    const ref = resolveBatchStepRef(step, snapshot);
+    const result = executeDesktopAction(
+      {
+        kind: step.kind,
+        ref,
+        text: step.text,
+        key: step.key,
+        direction: step.direction,
+        amount: step.amount,
+      },
+      snapshot,
+      {
+        access: options.access,
+        approvedFingerprints: options.approvedFingerprints,
+        stepId: step.id,
+        session: options.session,
+        desktopBinary: options.desktopBinary,
+        env: options.env,
+        timeoutMs: options.timeoutMs,
+      },
+    );
+    records.push({ id: step.id, snapshotId: snapshot.snapshotId, result });
+
+    if (result.status === "approval_required") {
+      return {
+        status: "approval_required",
+        snapshotCount,
+        initialSnapshotId,
+        finalSnapshotId: snapshot.snapshotId,
+        completedStepIds,
+        stoppedAtStepId: step.id,
+        askCard: result.askCard,
+        retryAllowed: false,
+        steps: records,
+      };
+    }
+
+    if (result.status === "stale_ref") {
+      return {
+        status: "stale_ref",
+        snapshotCount,
+        initialSnapshotId,
+        finalSnapshotId: snapshot.snapshotId,
+        completedStepIds,
+        stoppedAtStepId: step.id,
+        retryAllowed: false,
+        error: `${result.errorCode}: ${result.stderr || result.stdout}`.trim(),
+        steps: records,
+      };
+    }
+
+    if (result.status === "denied") {
+      const isStale = result.decision.code === "STALE_REF" || result.decision.code === "INVALID_ARGS";
+      return {
+        status: isStale ? "stale_ref" : "denied",
+        snapshotCount,
+        initialSnapshotId,
+        finalSnapshotId: snapshot.snapshotId,
+        completedStepIds,
+        stoppedAtStepId: step.id,
+        retryAllowed: false,
+        error: `${result.decision.code}: ${result.decision.reason}`,
+        steps: records,
+      };
+    }
+
+    if (result.status === "failed") {
+      return {
+        status: "failed",
+        snapshotCount,
+        initialSnapshotId,
+        finalSnapshotId: snapshot.snapshotId,
+        completedStepIds,
+        stoppedAtStepId: step.id,
+        retryAllowed: false,
+        error: `${result.errorCode}: ${result.stderr || result.stdout}`.trim(),
+        steps: records,
+      };
+    }
+
+    completedStepIds.push(step.id);
+
+    const hasMoreSteps = i + 1 < steps.length;
+    if (step.refreshAfter && hasMoreSteps) {
+      try {
+        snapshot = captureSnapshot();
+      } catch (error) {
+        return {
+          status: "failed",
+          snapshotCount,
+          initialSnapshotId,
+          finalSnapshotId: snapshot.snapshotId,
+          completedStepIds,
+          stoppedAtStepId: step.id,
+          retryAllowed: false,
+          error: `refreshAfter snapshot failed: ${(error as Error).message}`,
+          steps: records,
+        };
+      }
+    }
+  }
+
+  let finalSnapshot: AccessibilitySnapshot | undefined;
+  if (options.verifyFinalSnapshot) {
+    try {
+      finalSnapshot = captureSnapshot();
+      snapshot = finalSnapshot;
+    } catch (error) {
+      return {
+        status: "failed",
+        snapshotCount,
+        initialSnapshotId,
+        finalSnapshotId: snapshot.snapshotId,
+        completedStepIds,
+        retryAllowed: false,
+        error: `verifyFinalSnapshot failed: ${(error as Error).message}`,
+        steps: records,
+      };
+    }
+  }
+
+  return {
+    status: "completed",
+    snapshotCount,
+    initialSnapshotId,
+    finalSnapshotId: snapshot.snapshotId,
+    ...(finalSnapshot && { finalSnapshot }),
+    completedStepIds,
+    retryAllowed: false,
+    steps: records,
+  };
 }

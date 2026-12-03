@@ -13,7 +13,7 @@ Zero-Focus Agent Kit 是一个零运行时依赖的 Node 24 原生 TypeScript �
 | 层级 | 工具 | 职责 | 安全与降级契约 |
 | :--- | :--- | :--- | :--- |
 | **无头网页登录态** | [`sessfork`](https://github.com/wasabihu/sessfork) | 按域名检查已分叉的 Chrome Cookies + LocalStorage（仅调 `--status --json`） | 严禁读取 `~/.sessfork/state.json` 或 `keys.json`；缺少登录态时发 `ask` 卡片而不阻塞 |
-| **无头原生桌面** | [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) | 通过系统无障碍树（`@<快照>:<控件>`）执行无抢焦 `click` / `type --stdin` | 裸引用与 `STALE_REF` 立刻硬停；密码/验证码框强制拒绝；提交/支付/删除/发送按钮升级为审批卡片 |
+| **无头原生桌面** | [`vercel-labs/agent-desktop`](https://github.com/vercel-labs/agent-desktop) | 通过系统无障碍树（`@<快照>:<控件>`）执行无抢焦单步或 `run-steps` 批处理操作（`click` / `set-value` / `type --stdin`） | 裸引用与 `STALE_REF` 立刻硬停；密码/验证码框强制拒绝；提交/支付/删除/发送按钮升级为审批卡片 |
 | **硬件级隔离** | [`superradcompany/microsandbox`](https://github.com/superradcompany/microsandbox) | 临时（`msb run <镜像> -- <命令>`）或具名 microVM 沙箱执行 | **默认安全闭合（Fail-Closed）**：缺少 `msb` 时直接报 `MSB_UNAVAILABLE`，绝不静默降级到宿主机裸跑 |
 | **Token 压缩** | [`rtk`](https://github.com/rtk-ai/rtk) | 强制 `RTK_EDITION=oss` 且关闭遥测（`RTK_TELEMETRY_DISABLED=1`） | 严格保留非零退出码；`--raw` 跳过压缩保证 JSON 字节级无损；未安装 `rtk` 时安全直通 |
 | **人工审批边界** | [`agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop) | 外部 Agent 插件（`plugins/zero-focus-agent/agent.ts`）与事件插件（`plugins/zero-focus-source/source.ts`） | 一轮不等人：遇高风险控件发 `ask` 卡片并结束本轮；仅认中台下发的 `context.answers`，下一轮重新快照并核对控件指纹后再执行 |
@@ -42,6 +42,19 @@ npm run demo
 
 # 3. 运行全套自动化测试（包含临时隔离中台的真实插件集成测试）
 npm test
+
+# 4. 一次快照串联多步受控桌面操作（遇高风险按钮或凭证框立刻中止，减少模型往返）
+cat <<'EOF' | node --disable-warning=ExperimentalWarning bin/zero-focus.ts run-steps
+{
+  "app": "CRM",
+  "access": "edit",
+  "interactiveOnly": true,
+  "steps": [
+    { "id": "memo", "kind": "set-value", "targetLabel": "Memo", "text": "已完成邮件跟进" },
+    { "id": "submit", "kind": "click", "targetLabel": "Submit Order" }
+  ]
+}
+EOF
 ```
 
 ## 接入 `agent-autoloop`
@@ -58,8 +71,8 @@ agent-autoloop add https://github.com/wasabihu/zero-focus-kit
 
 4 个外部 CLI（`sessfork`、`agent-desktop`、`microsandbox`、`rtk`）均为可选组件，缺席时严格按安全契约降级（`microsandbox` 默认闭合硬停、`sessfork` 发非阻塞审批卡、`rtk` 安全直通）。
 
-- **已真机实测**：macOS（Apple Silicon）+ Node 24 + `agent-desktop v1.3.1` 只读快照/读取 + `rtk` OSS 模式 + 隔离临时 `agent-autoloop` 中台（含 `agent-autoloop add` 一键安装与两轮审批卡片闭环）。
-- **已自动化单测覆盖**：跨平台命令编排、`STALE_REF` / `SNAPSHOT_NOT_FOUND` 硬停、界面漂移拦击、HMAC 验签、闭合沙箱与 Python 桥接（无任何外部 CLI 时 `npm test` 也可独立全绿通过）。
+- **已真机实测**：macOS（Apple Silicon）+ Node 24 + `agent-desktop v1.4.0` 只读快照/读取 + `rtk` OSS 模式 + 隔离临时 `agent-autoloop` 中台（含 `agent-autoloop add` 一键安装与两轮审批卡片闭环）。
+- **已自动化单测覆盖**：跨平台命令编排、受控多步批处理（`executeDesktopBatch` / `run-steps`，含 `refreshAfter` 与终态回读）、`STALE_REF` / `SNAPSHOT_NOT_FOUND` 硬停、界面漂移拦击、HMAC 验签、闭合沙箱与 Python 桥接（无任何外部 CLI 时 `npm test` 也可独立全绿通过）。
 
 ## 许可证
 

@@ -7,7 +7,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { executeDesktopAction, parseAccessibilitySnapshot, takeDesktopSnapshot } from "../src/desktop.ts";
+import {
+  executeDesktopAction,
+  executeDesktopBatch,
+  parseAccessibilitySnapshot,
+  takeDesktopSnapshot,
+} from "../src/desktop.ts";
 import { classifyDesktopAction, fingerprintOf } from "../src/policy.ts";
 import { findExecutableOnPath } from "../src/rtk.ts";
 import { cleanEnv, makeTempDir, writeNodeCli } from "./helpers.ts";
@@ -401,3 +406,122 @@ test(
     assert.equal(missingRes.retryAllowed, false);
   },
 );
+
+test("executeDesktopBatch runs multi-step form fills in one snapshot, supports refreshAfter & verifyFinalSnapshot, and halts before high-risk or credential steps", () => {
+  const binDir = join(scratch, "bin-batch");
+  const counterFile = join(scratch, "batch-snap-count.txt");
+  const recorded = join(scratch, "batch-calls.jsonl");
+  const fakeDesktop = writeNodeCli(
+    binDir,
+    "agent-desktop",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    const stdinText = args.includes("--stdin") ? fs.readFileSync(0, "utf8") : null;
+    fs.appendFileSync(${JSON.stringify(recorded)}, JSON.stringify({ argv: args, stdin: stdinText }) + "\\n");
+
+    if (args[0] === "snapshot") {
+      const n = fs.existsSync(${JSON.stringify(counterFile)})
+        ? Number(fs.readFileSync(${JSON.stringify(counterFile)}, "utf8")) + 1
+        : 1;
+      fs.writeFileSync(${JSON.stringify(counterFile)}, String(n));
+      const sid = "s_batch_" + n;
+      const elements = n === 1
+        ? [
+            { ref_id: "@" + sid + ":e1", role: "textfield", name: "Contact Name" },
+            { ref_id: "@" + sid + ":e2", role: "textfield", name: "Company" },
+            { ref_id: "@" + sid + ":e3", role: "button", name: "More Details" },
+          ]
+        : [
+            { ref_id: "@" + sid + ":e1", role: "textfield", name: "Notes", value: "Updated" },
+            { ref_id: "@" + sid + ":e2", role: "button", name: "Confirm Payment" },
+            { ref_id: "@" + sid + ":e3", role: "button", name: "Close" },
+            { ref_id: "@" + sid + ":e4", role: "textfield", name: "API Key", states: ["secure"] },
+          ];
+      process.stdout.write(JSON.stringify({
+        version: "2.7",
+        ok: true,
+        command: "snapshot",
+        data: { app: "Contacts", snapshot_id: sid, complete: true, tree: { role: "window", children: elements } }
+      }));
+      process.exit(0);
+    }
+
+    process.stdout.write(JSON.stringify({ version: "2.7", ok: true, command: args[0], data: {} }));
+    process.exit(0);
+    `,
+  );
+
+  // 1. Safe multi-step batch with refreshAfter + verifyFinalSnapshot
+  const okBatch = executeDesktopBatch(
+    [
+      { id: "fill-name", kind: "set-value", targetLabel: "Contact Name", text: "Daniel Reyes" },
+      { id: "fill-company", kind: "type", targetLabel: "Company", text: "Acme Lab" },
+      { id: "open-details", kind: "click", targetLabel: "More Details", refreshAfter: true },
+      { id: "fill-notes", kind: "set-value", targetLabel: "Notes", text: "Met at expo" },
+    ],
+    {
+      app: "Contacts",
+      access: "edit",
+      interactiveOnly: true,
+      verifyFinalSnapshot: true,
+      desktopBinary: fakeDesktop,
+      env: cleanEnv(),
+    },
+  );
+  assert.equal(okBatch.status, "completed");
+  assert.equal(okBatch.snapshotCount, 3); // initial + refreshAfter + verifyFinalSnapshot
+  assert.equal(okBatch.initialSnapshotId, "s_batch_1");
+  assert.equal(okBatch.finalSnapshotId, "s_batch_3");
+  assert.deepEqual(okBatch.completedStepIds, ["fill-name", "fill-company", "open-details", "fill-notes"]);
+  assert.ok(okBatch.finalSnapshot);
+
+  // 2. High-risk step mid-batch halts BEFORE clicking Confirm Payment and NEVER runs trailing Close
+  const gatedBatch = executeDesktopBatch(
+    [
+      { id: "fill-note-2", kind: "set-value", targetLabel: "Notes", text: "Ready" },
+      { id: "pay", kind: "click", targetLabel: "Confirm Payment" },
+      { id: "close", kind: "click", targetLabel: "Close" },
+    ],
+    {
+      app: "Contacts",
+      access: "edit",
+      desktopBinary: fakeDesktop,
+      env: cleanEnv(),
+    },
+  );
+  assert.equal(gatedBatch.status, "approval_required");
+  assert.deepEqual(gatedBatch.completedStepIds, ["fill-note-2"]);
+  assert.equal(gatedBatch.stoppedAtStepId, "pay");
+  assert.ok(gatedBatch.askCard);
+  assert.equal(gatedBatch.retryAllowed, false);
+
+  // 3. Credential step mid-batch hard-denies and stops remaining steps
+  const credBatch = executeDesktopBatch(
+    [
+      { id: "secret", kind: "type", targetLabel: "API Key", text: "sk-123" },
+      { id: "after-secret", kind: "click", targetLabel: "Close" },
+    ],
+    {
+      app: "Contacts",
+      access: "full",
+      desktopBinary: fakeDesktop,
+      env: cleanEnv(),
+    },
+  );
+  assert.equal(credBatch.status, "denied");
+  assert.deepEqual(credBatch.completedStepIds, []);
+  assert.equal(credBatch.stoppedAtStepId, "secret");
+  assert.match(credBatch.error ?? "", /CREDENTIAL_FIELD/);
+
+  // Verify no click on Confirm Payment / Close and no type on API Key ever reached the subprocess
+  const calls = readFileSync(recorded, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const mutatedRefs = calls.filter((c) => c.argv[0] !== "snapshot").map((c) => ({ cmd: c.argv[0], ref: c.argv[1], stdin: c.stdin }));
+  assert.deepEqual(mutatedRefs, [
+    { cmd: "set-value", ref: "@s_batch_1:e1", stdin: "Daniel Reyes" },
+    { cmd: "type", ref: "@s_batch_1:e2", stdin: "Acme Lab" },
+    { cmd: "click", ref: "@s_batch_1:e3", stdin: null },
+    { cmd: "set-value", ref: "@s_batch_2:e1", stdin: "Met at expo" },
+    { cmd: "set-value", ref: "@s_batch_4:e1", stdin: "Ready" },
+  ]);
+});

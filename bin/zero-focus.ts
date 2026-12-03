@@ -3,6 +3,7 @@
 // Subcommands: doctor, classify, preflight, run-turn, exec, --version, --help.
 import { readFileSync } from "node:fs";
 import { runZeroFocusTurn } from "../src/bridge.ts";
+import { executeDesktopBatch } from "../src/desktop.ts";
 import { formatDoctorReport, runDoctorAsync } from "../src/doctor.ts";
 import { runInMicrosandbox } from "../src/microsandbox.ts";
 import { classifyDesktopAction } from "../src/policy.ts";
@@ -13,6 +14,7 @@ import type {
   AccessibilitySnapshot,
   AutoloopContext,
   DesktopAction,
+  DesktopStepSpec,
   ElementFingerprint,
   WorkflowPlan,
 } from "../src/types.ts";
@@ -28,6 +30,7 @@ function printHelp(): void {
       "  zero-focus doctor [--json] [--strict]              Check sessfork, agent-desktop, microsandbox, rtk, agent-autoloop",
       "  zero-focus classify < payload.json                 Classify a desktop Accessibility Tree action (allow / require_card_approval / deny)",
       "  zero-focus preflight --domain <d> [--domain ...]   Check sessfork domain readiness without reading secret files",
+      "  zero-focus run-steps < batch.json                  Run a guarded desktop step batch (single snapshot + STALE_REF/policy stops)",
       "  zero-focus run-turn --plan <file> [--context <f>] [--access read|edit|full] [--json]",
       "  zero-focus exec [--raw] [--sandbox <image>] -- <cmd...>",
       "  zero-focus --version | --help",
@@ -90,6 +93,50 @@ function cmdPreflight(args: string[]): number {
   const result = checkSessforkPreflight(domains, { env: process.env });
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   return result.ready ? 0 : 1;
+}
+
+function cmdRunSteps(): number {
+  const raw = readStdin().trim();
+  if (!raw) {
+    process.stderr.write(
+      "run-steps requires a JSON payload on stdin: { app?, windowId?, surface?, snapshot?, access?, steps: [...] }\n",
+    );
+    return 2;
+  }
+  const input = JSON.parse(raw) as {
+    app?: string;
+    windowId?: string;
+    surface?: string;
+    interactiveOnly?: boolean;
+    compact?: boolean;
+    skeleton?: boolean;
+    session?: string;
+    snapshot?: AccessibilitySnapshot;
+    access?: AccessMode;
+    approvedFingerprints?: ElementFingerprint[];
+    verifyFinalSnapshot?: boolean;
+    steps: DesktopStepSpec[];
+  };
+  if (!Array.isArray(input.steps)) {
+    process.stderr.write("run-steps payload must contain a `steps` array\n");
+    return 2;
+  }
+  const result = executeDesktopBatch(input.steps, {
+    app: input.app,
+    windowId: input.windowId,
+    surface: input.surface,
+    interactiveOnly: input.interactiveOnly,
+    compact: input.compact,
+    skeleton: input.skeleton,
+    session: input.session,
+    initialSnapshot: input.snapshot,
+    access: input.access ?? "edit",
+    approvedFingerprints: input.approvedFingerprints,
+    verifyFinalSnapshot: input.verifyFinalSnapshot,
+    env: process.env,
+  });
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  return result.status === "completed" || result.status === "approval_required" ? 0 : 1;
 }
 
 function cmdRunTurn(args: string[]): number {
@@ -185,6 +232,7 @@ async function main(): Promise<void> {
     if (sub === "doctor") code = await cmdDoctor(rest);
     else if (sub === "classify") code = cmdClassify();
     else if (sub === "preflight") code = cmdPreflight(rest);
+    else if (sub === "run-steps") code = cmdRunSteps();
     else if (sub === "run-turn") code = cmdRunTurn(rest);
     else if (sub === "exec") code = cmdExec(rest);
     else {
