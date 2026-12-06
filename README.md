@@ -170,6 +170,10 @@ npm test
 npm run typecheck
 ```
 
+## Security Audits & Commercial Support
+
+Need an independent pre-launch security review for your SaaS, multi-tenant auth/RLS boundaries, or AI/MCP agent stack? I offer fixed-scope **48-hour async written security audits** (zero calls, redacted PoCs, and optional merge-ready patches): [wasabihu.github.io/blog/audit](https://wasabihu.github.io/blog/audit/) · [All open-source & commercial work](https://wasabihu.github.io/blog/work/).
+
 ## License
 
 [MIT](LICENSE)

@@ -74,6 +74,10 @@ agent-autoloop add https://github.com/wasabihu/zero-focus-kit
 - **已真机实测**：macOS（Apple Silicon）+ Node 24 + `agent-desktop v1.4.0` 只读快照/读取 + `rtk` OSS 模式 + 隔离临时 `agent-autoloop` 中台（含 `agent-autoloop add` 一键安装与两轮审批卡片闭环）。
 - **已自动化单测覆盖**：跨平台命令编排、受控多步批处理（`executeDesktopBatch` / `run-steps`，含 `refreshAfter` 与终态回读）、`STALE_REF` / `SNAPSHOT_NOT_FOUND` 硬停、界面漂移拦击、HMAC 验签、闭合沙箱与 Python 桥接（无任何外部 CLI 时 `npm test` 也可独立全绿通过）。
 
+## 上线前安全审计与商业支持
+
+如果你的 SaaS、多租户鉴权 / RLS 边界或 AI / MCP Agent 工具链需要上线前独立安全复核，我提供固定范围的 **48 小时纯文字异步安全审计**（免开会、脱敏 PoC 报告与可选可合入修复补丁）：[安全审计说明](https://wasabihu.github.io/blog/audit/) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/)。
+
 ## 许可证
 
 [MIT](LICENSE)
